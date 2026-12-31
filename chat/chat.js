@@ -23,13 +23,9 @@
 		{ id: 'comic', label: 'Comic' },
 		{ id: 'display', label: 'Display' }
 	];
-	const SERVER_TIERS = Object.freeze([
-		{ id: 0, label: 'Starter', channels: 12, mediaMB: 1 },
-		{ id: 1, label: 'Bronze', channels: 20, mediaMB: 2 },
-		{ id: 2, label: 'Silver', channels: 36, mediaMB: 4 },
-		{ id: 3, label: 'Gold', channels: 60, mediaMB: 8 }
-	]);
+	const SERVER_MEDIA_MB = 8;
 	const DEFAULT_MEDIA_MB = 2;
+	const MAX_SERVER_CHANNELS = 60;
 	const MAX_SERVER_TIERS = 12;
 	const TIER_PERMISSION_OPTIONS = Object.freeze([
 		{ id: 'moderate', label: 'Delete messages and post in moderator-only channels' },
@@ -39,6 +35,9 @@
 	const MAX_UPLOAD_SOURCE = 25 * 1024 * 1024;
 	const POST_MODE_LABELS = Object.freeze({ all: 'Everyone', mods: 'Moderators only', none: 'Read only' });
 	const MAX_PUBLIC_CHANNELS = 30;
+	const KLIPY_API_BASE = 'https://api.klipy.com/api/v1';
+	const KLIPY_MEDIA_HOSTS = Object.freeze(['static.klipy.com', 'static1.klipy.com', 'static2.klipy.com']);
+	const KLIPY_CUSTOMER_KEY = 'humming-chat-klipy-customer';
 	const PUBLIC_SERVER_NAME = 'HummingChat';
 	const PUBLIC_MOD_USERNAME = 'hummingbird-9';
 	const RESTRICTED_CHANNEL_ID = 'website-updates';
@@ -53,6 +52,9 @@
 	const TWEMOJI_ROOT = 'chat/twemoji/';
 	const TWEMOJI_SCRIPT = 'chat/twemoji.min.js?v=twemoji-14.0.2';
 	const RECENT_EMOJIS_KEY = 'humming-chat-recent-emojis';
+	const VOICE_VISUAL_KEY = 'humming-chat-voice-visual';
+	const VOICE_WAVE_BARS = 16;
+	const VOICE_SPECTRO_BANDS = 24;
 	const FALLBACK_EMOJI_CATEGORIES = Object.freeze([
 		{
 			id: 'smileys', label: 'Smileys', icon: '😀',
@@ -187,10 +189,6 @@
 		if (Array.isArray(savedRecent)) recentEmojis = savedRecent.filter(item => typeof item === 'string').slice(0, 24);
 	} catch (_) {}
 
-	function tierInfo(value) {
-		const id = Number(value);
-		return SERVER_TIERS.find(tier => tier.id === id) || SERVER_TIERS[0];
-	}
 	function channelPostMode(channel) {
 		return channel && (channel.postMode === 'mods' || channel.postMode === 'none') ? channel.postMode : 'all';
 	}
@@ -206,13 +204,6 @@
 		if (mode === 'mods') return channel && channel.restricted ? 'LOCKED' : 'MODS';
 		return '';
 	}
-	function channelModeHint(channel) {
-		const mode = channelPostMode(channel);
-		let text = mode === 'none' ? 'Read only' : mode === 'mods' ? (channel && channel.restricted ? 'Only ' + PUBLIC_MOD_USERNAME + ' can post' : 'Only moderators can post') : 'Everyone can post';
-		if (!channelMediaOn(channel)) text += ' · Images off';
-		return text;
-	}
-
 	function normalizePublicChannel(channel) {
 		if (!channel || typeof channel !== 'object') return null;
 		const id = typeof channel.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(channel.id) ? channel.id : '';
@@ -227,7 +218,8 @@
 			restricted,
 			type,
 			postMode: type === 'voice' ? 'all' : restricted ? 'mods' : channelPostMode(channel),
-			media: type === 'voice' ? false : channelMediaOn(channel)
+			media: type === 'voice' ? false : channelMediaOn(channel),
+			createdBy: typeof channel.createdBy === 'string' ? channel.createdBy : ''
 		};
 	}
 
@@ -414,7 +406,6 @@
 	const serverList = document.getElementById('chatServerList');
 	const inviteSection = document.getElementById('chatInviteSection');
 	const inviteList = document.getElementById('chatInviteList');
-	const refreshBtn = document.getElementById('chatRefreshBtn');
 	const newDmBtn = document.getElementById('chatNewDmBtn');
 	const newServerBtn = document.getElementById('chatNewServerBtn');
 	const roomView = document.getElementById('chatRoomView');
@@ -434,6 +425,7 @@
 	const messageInput = document.getElementById('chatMessage');
 	const sendBtn = document.getElementById('chatSend');
 	const emojiBtn = document.getElementById('chatEmojiBtn');
+	const gifBtn = document.getElementById('chatGifBtn');
 	const attachBtn = document.getElementById('chatAttachBtn');
 	const attachInput = document.getElementById('chatAttachInput');
 	const attachPreview = document.getElementById('chatAttachPreview');
@@ -452,9 +444,9 @@
 
 	if (!shell || !sidebar || !accountEl || !authEl || !publicLink || !dmHomeBtn || !dmHomeDivider || !publicSection || !publicChannelsEl || !channelSectionTitle || !publicAddBtn ||
 		!guestHint || !dmSection || !dmList || !dmSearchWrap || !dmSearchInput || !serverSection || !serverList || !inviteSection || !inviteList ||
-		!refreshBtn || !newDmBtn || !newServerBtn || !roomView || !titleEl || !subtitleEl || !inviteBtn ||
+		!newDmBtn || !newServerBtn || !roomView || !titleEl || !subtitleEl || !inviteBtn ||
 		!channelSettingsBtn || !serverSettingsBtn || !panelView || !panelTitle || !panelSubtitle || !panelBody ||
-		!panelBack || !messageList || !emptyEl || !form || !messageInput || !sendBtn || !emojiBtn || !attachBtn || !attachInput || !attachPreview ||
+		!panelBack || !messageList || !emptyEl || !form || !messageInput || !sendBtn || !emojiBtn || !gifBtn || !attachBtn || !attachInput || !attachPreview ||
 		!replyBanner || !replyName || !replyText || !replyCancel || !composerLock || !statusEl || !noteEl ||
 		!modal || !modalClose || !modalTitle || !modalText || !modalBody) return;
 	const composerArea = form.closest('.chat-composer-area');
@@ -476,6 +468,11 @@
 	let socket = null;
 	let retryTimer = 0;
 	let retryCount = 0;
+	let listsSocket = null;
+	let listsRetry = 0;
+	let listsRetryTimer = 0;
+	let listsHeartbeat = 0;
+	let listsRefreshTimer = 0;
 	let loaded = false;
 	let messages = [];
 	let authMode = '';
@@ -491,6 +488,10 @@
 	let editDraft = '';
 	let emojiPop = null;
 	let emojiPopCleanup = null;
+	let gifPop = null;
+	let gifPopCleanup = null;
+	let gifConfigCache = null;
+	let gifSearchTimer = 0;
 	let pendingAttachment = null;
 	let attachBusy = false;
 	let suggestPop = null;
@@ -510,7 +511,15 @@
 		pcs: new Map(),
 		audios: new Map(),
 		offered: new Set(),
-		pendingCandidates: new Map()
+		pendingCandidates: new Map(),
+		visualStyle: loadVoiceVisualStyle(),
+		audioCtx: null,
+		analysers: new Map(),
+		nodes: new Map(),
+		histories: new Map(),
+		frames: 0,
+		lastResume: 0,
+		accentRgb: [127, 227, 161]
 	};
 
 	function el(tag, className = '', text) {
@@ -686,6 +695,12 @@
 		return Boolean(me && me.username.toLowerCase() === PUBLIC_MOD_USERNAME);
 	}
 
+	function publicChannelCanDelete(channel) {
+		if (!me || !channel) return false;
+		if (isPublicModerator()) return true;
+		return Boolean(channel.createdBy && channel.createdBy === me.id);
+	}
+
 	function currentChannelInfo() {
 		if (currentRoom.kind === 'dms') {
 			return { kind: 'dms', channel: null, server: null, name: '', type: 'text', voice: false, postMode: 'none', media: false, restricted: false };
@@ -795,6 +810,12 @@
 		return serverTierPermission(server, 'channels');
 	}
 
+	function serverChannelCanDelete(server, channel) {
+		if (!me || !server || !channel) return false;
+		if (serverCanManageChannels(server)) return true;
+		return Boolean(channel.createdBy && channel.createdBy === me.id);
+	}
+
 	function serverCanManageSettings(server) {
 		return serverTierPermission(server, 'settings');
 	}
@@ -836,7 +857,7 @@
 
 	function mediaLimitMb() {
 		const info = currentChannelInfo();
-		if (info.kind === 'server' && info.server) return tierInfo(info.server.tier).mediaMB;
+		if (info.kind === 'server' && info.server) return SERVER_MEDIA_MB;
 		return DEFAULT_MEDIA_MB;
 	}
 
@@ -847,6 +868,10 @@
 		const info = currentChannelInfo();
 		const allowed = canPostHere() && info.media;
 		attachBtn.disabled = messageInput.disabled || !allowed || attachBusy;
+		gifBtn.disabled = messageInput.disabled || !allowed || attachBusy;
+		if (!info.media && info.name) gifBtn.title = 'GIFs are turned off in #' + info.name;
+		else if (!canPostHere()) gifBtn.title = 'You cannot post in this channel';
+		else gifBtn.title = 'Insert GIF';
 		if (!info.media && info.name) attachBtn.title = 'Image attachments are turned off in #' + info.name;
 		else if (!canPostHere()) attachBtn.title = 'You cannot post in this channel';
 		else attachBtn.title = 'Add an image (up to ' + mediaLimitMb() + ' MB)';
@@ -916,6 +941,7 @@
 		if (!message) return '';
 		if (message.explicit === true && !showExplicitWords) return 'Hidden message';
 		const text = String(message.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+		if (!text && message.gif) return 'GIF';
 		if (!text && message.image) return 'Photo';
 		return text;
 	}
@@ -1066,6 +1092,7 @@
 
 	function openEmojiPicker(anchor, onPick) {
 		closeEmojiPicker();
+		closeGifPicker();
 		if (!anchor) return;
 		const pop = el('div', 'chat-emoji-pop');
 		pop.id = 'chatEmojiPop';
@@ -1257,6 +1284,376 @@
 		try {
 			messageInput.setSelectionRange(position, position);
 		} catch (_) {}
+	}
+
+	function closeGifPicker() {
+		if (gifSearchTimer) {
+			window.clearTimeout(gifSearchTimer);
+			gifSearchTimer = 0;
+		}
+		if (gifPopCleanup) {
+			const cleanup = gifPopCleanup;
+			gifPopCleanup = null;
+			try {
+				cleanup();
+			} catch (_) {}
+		}
+		if (gifPop) {
+			gifPop.remove();
+			gifPop = null;
+		}
+	}
+
+	function klipyMediaUrl(path) {
+		if (typeof path !== 'string' || !path) return '';
+		try {
+			const parsed = new URL(path);
+			if (parsed.protocol !== 'https:' || !KLIPY_MEDIA_HOSTS.includes(parsed.hostname)) return '';
+			return path;
+		} catch (_) {
+			return '';
+		}
+	}
+
+	function klipyCustomerId() {
+		try {
+			let id = localStorage.getItem(KLIPY_CUSTOMER_KEY) || '';
+			if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+				id = typeof crypto.randomUUID === 'function'
+					? crypto.randomUUID()
+					: 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+				localStorage.setItem(KLIPY_CUSTOMER_KEY, id);
+			}
+			return id;
+		} catch (_) {
+			return '';
+		}
+	}
+
+	function loadGifConfig() {
+		if (!gifConfigCache) {
+			gifConfigCache = api('/gifs/config').then(data => {
+				if (!data || data.enabled !== true || typeof data.key !== 'string' || !data.key) return { enabled: false, key: '' };
+				return { enabled: true, key: data.key };
+			}).catch(error => {
+				gifConfigCache = null;
+				throw error;
+			});
+		}
+		return gifConfigCache;
+	}
+
+	async function fetchKlipyPage(config, query, page, signal) {
+		const q = String(query || '').trim();
+		const params = new URLSearchParams({ page: String(page), per_page: '24' });
+		if (q) params.set('q', q);
+		const cid = klipyCustomerId();
+		if (cid) params.set('customer_id', cid);
+		const region = String(navigator.language || '').split('-')[1];
+		if (region) params.set('locale', region.toLowerCase());
+		const url = KLIPY_API_BASE + '/' + encodeURIComponent(config.key) + '/gifs/' + (q ? 'search' : 'trending') + '?' + params.toString();
+		const response = await fetch(url, { headers: { Accept: 'application/json' }, signal });
+		if (!response.ok) {
+			const error = new Error(response.status === 429 ? 'GIF search is busy. Try again in a moment.' : 'Could not load GIFs.');
+			error.status = response.status;
+			throw error;
+		}
+		const body = await response.json();
+		const data = body && body.data && typeof body.data === 'object' ? body.data : {};
+		return { items: Array.isArray(data.data) ? data.data : [], hasNext: data.has_next === true };
+	}
+
+	function klipyGifFile(gif, sizes, formats) {
+		const file = gif && gif.file && typeof gif.file === 'object' ? gif.file : {};
+		for (const size of sizes) {
+			const group = file[size];
+			if (!group || typeof group !== 'object') continue;
+			for (const format of formats) {
+				const item = group[format];
+				if (item && klipyMediaUrl(item.url)) return item;
+			}
+		}
+		return null;
+	}
+
+	function sendGif(gif, media, config, query) {
+		if (!gif || !media) return;
+		if (!isOpen()) {
+			showNote('Chat is offline. Try again when it reconnects.', true);
+			return;
+		}
+		const info = currentChannelInfo();
+		if (!canPostHere()) {
+			showNote(info.postMode === 'none' ? '#' + info.name + ' is read-only.' : 'Only moderators can post in #' + info.name + '.', true);
+			return;
+		}
+		if (!info.media) {
+			showNote('GIFs are turned off' + (info.name ? ' in #' + info.name : '') + '.', true);
+			return;
+		}
+		if (!me) {
+			promptLoginFor('send GIFs');
+			return;
+		}
+		if (pendingAttachment) {
+			showNote('Send or remove the image you attached first.', true);
+			return;
+		}
+		if (attachBusy) return;
+		const id = typeof crypto.randomUUID === 'function'
+			? crypto.randomUUID()
+			: 'm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+		const activeReply = replyTarget ? { ...replyTarget } : null;
+		const payload = {
+			type: 'message',
+			id,
+			text: '',
+			gif: {
+				url: media.url,
+				width: Math.max(1, Math.round(Number(media.width) || 0)),
+				height: Math.max(1, Math.round(Number(media.height) || 0)),
+				title: String(gif.title || '').slice(0, 120),
+				slug: String(gif.slug || '').slice(0, 80)
+			}
+		};
+		if (activeReply) payload.replyTo = activeReply.id;
+		if (showExplicitWords) payload.explicit = true;
+		try {
+			socket.send(JSON.stringify(payload));
+		} catch (_) {
+			showNote('Chat is offline. Try again when it reconnects.', true);
+			return;
+		}
+		ownIds.add(id);
+		if (ownIds.size > 500) ownIds.delete(ownIds.values().next().value);
+		pending.set(id, { text: '', reply: activeReply });
+		clearReplyTarget();
+		showNote(DEFAULT_NOTE);
+		updateSendState();
+		closeGifPicker();
+		if (!messageInput.disabled) messageInput.focus();
+		try {
+			const slug = String(gif.slug || '');
+			if (config && config.key && slug) {
+				fetch(KLIPY_API_BASE + '/' + encodeURIComponent(config.key) + '/gifs/share/' + encodeURIComponent(slug), {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ customer_id: klipyCustomerId(), q: String(query || '').trim() }),
+					keepalive: true
+				}).catch(() => {});
+			}
+		} catch (_) {}
+	}
+
+	function openGifPicker(anchor) {
+		closeEmojiPicker();
+		closeGifPicker();
+		if (!anchor) return;
+		const pop = el('div', 'chat-emoji-pop chat-gif-pop');
+		pop.id = 'chatGifPop';
+		pop.setAttribute('role', 'dialog');
+		pop.setAttribute('aria-label', 'Pick a GIF');
+		const searchRow = el('div', 'chat-emoji-search-row');
+		const searchInput = el('input', 'chat-emoji-search chat-gif-search');
+		searchInput.type = 'search';
+		searchInput.placeholder = 'Search KLIPY';
+		searchInput.maxLength = 60;
+		searchInput.autocomplete = 'off';
+		searchInput.spellcheck = false;
+		searchInput.setAttribute('aria-label', 'Search KLIPY');
+		const searchClear = el('button', 'chat-emoji-search-clear');
+		searchClear.type = 'button';
+		searchClear.append(closeIcon(14));
+		searchClear.title = 'Clear search';
+		searchClear.setAttribute('aria-label', 'Clear search');
+		searchClear.hidden = true;
+		searchRow.append(searchInput, searchClear);
+		const status = el('p', 'chat-emoji-status');
+		status.hidden = true;
+		const grid = el('div', 'chat-gif-grid');
+		const footer = el('div', 'chat-gif-footer');
+		const credit = el('a', '', 'Powered by KLIPY');
+		credit.href = 'https://klipy.com';
+		credit.target = '_blank';
+		credit.rel = 'noopener noreferrer';
+		footer.append(credit);
+		pop.append(searchRow, status, grid, footer);
+		document.body.append(pop);
+
+		let config = null;
+		let query = '';
+		let page = 1;
+		let hasNext = false;
+		let loading = false;
+		let loadedOnce = false;
+		let requestSeq = 0;
+		let abort = null;
+		let disposed = false;
+
+		const setStatus = text => {
+			status.hidden = !text;
+			status.textContent = text || '';
+		};
+
+		const renderItem = gif => {
+			const preview = klipyGifFile(gif, ['sm', 'xs', 'md'], ['webp', 'gif']) || klipyGifFile(gif, ['sm', 'xs', 'md'], ['jpg']);
+			if (!preview) return null;
+			const btn = el('button', 'chat-gif-item');
+			btn.type = 'button';
+			btn.title = gif.title || 'GIF';
+			btn.setAttribute('aria-label', 'Send ' + (gif.title || 'GIF'));
+			const img = el('img');
+			img.src = preview.url;
+			img.alt = gif.title || 'GIF';
+			img.loading = 'lazy';
+			img.decoding = 'async';
+			img.draggable = false;
+			btn.append(img);
+			btn.addEventListener('click', () => {
+				const media = klipyGifFile(gif, ['md', 'sm', 'hd'], ['webp', 'gif']);
+				if (!media) {
+					showNote('That GIF is not available. Pick another one.', true);
+					return;
+				}
+				sendGif(gif, media, config, query);
+			});
+			return btn;
+		};
+
+		const load = async reset => {
+			if (disposed) return;
+			if (!reset && (loading || !hasNext)) return;
+			if (reset) {
+				page = 1;
+				hasNext = false;
+				loadedOnce = false;
+				grid.replaceChildren();
+			}
+			loading = true;
+			const seq = ++requestSeq;
+			if (abort) {
+				try { abort.abort(); } catch (_) {}
+			}
+			abort = typeof AbortController === 'function' ? new AbortController() : null;
+			let timedOut = false;
+			const timer = abort ? window.setTimeout(() => {
+				timedOut = true;
+				try { abort.abort(); } catch (_) {}
+			}, 10000) : 0;
+			setStatus(loadedOnce ? 'Loading more GIFs…' : 'Loading GIFs…');
+			try {
+				if (!config) config = await loadGifConfig();
+				if (disposed || seq !== requestSeq) return;
+				if (!config.enabled) {
+					setStatus('hurry up and add the api key to cloudflare');
+					return;
+				}
+				const result = await fetchKlipyPage(config, query, page, abort ? abort.signal : undefined);
+				if (disposed || seq !== requestSeq) return;
+				const fragment = document.createDocumentFragment();
+				let added = 0;
+				for (const gif of result.items) {
+					const node = renderItem(gif);
+					if (!node) continue;
+					fragment.append(node);
+					added += 1;
+				}
+				grid.append(fragment);
+				hasNext = result.hasNext === true;
+				loadedOnce = true;
+				if (added > 0) page += 1;
+				const empty = grid.childElementCount === 0;
+				setStatus(empty ? (query.trim() ? 'No GIFs found for “' + query.trim() + '”' : 'No GIFs to show.') : '');
+			} catch (error) {
+				if (disposed || seq !== requestSeq) return;
+				setStatus(timedOut ? 'GIF search took too long. Try again.' : (error && error.message ? error.message : 'Could not load GIFs.'));
+			} finally {
+				if (timer) window.clearTimeout(timer);
+				if (seq === requestSeq) loading = false;
+			}
+		};
+
+		searchInput.addEventListener('input', () => {
+			query = searchInput.value || '';
+			searchClear.hidden = !query;
+			if (gifSearchTimer) window.clearTimeout(gifSearchTimer);
+			gifSearchTimer = window.setTimeout(() => {
+				gifSearchTimer = 0;
+				load(true);
+			}, 320);
+		});
+		searchInput.addEventListener('keydown', event => {
+			if (event.key !== 'Enter') return;
+			event.preventDefault();
+			if (gifSearchTimer) {
+				window.clearTimeout(gifSearchTimer);
+				gifSearchTimer = 0;
+			}
+			query = searchInput.value || '';
+			searchClear.hidden = !query;
+			load(true);
+		});
+		searchClear.addEventListener('click', () => {
+			query = '';
+			searchInput.value = '';
+			searchClear.hidden = true;
+			load(true);
+			searchInput.focus();
+		});
+		grid.addEventListener('scroll', () => {
+			if (loading || !hasNext) return;
+			if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 140) load(false);
+		}, { passive: true });
+
+		const rect = anchor.getBoundingClientRect();
+		const pw = pop.offsetWidth || 360;
+		const ph = pop.offsetHeight || 440;
+		let left = rect.right - pw;
+		if (left < 8) left = rect.left;
+		left = Math.max(8, Math.min(window.innerWidth - pw - 8, left));
+		let top = rect.bottom + 6;
+		if (top + ph > window.innerHeight - 8) top = rect.top - ph - 6;
+		top = Math.max(8, top);
+		pop.style.left = Math.round(left) + 'px';
+		pop.style.top = Math.round(top) + 'px';
+		const onPointer = event => {
+			if (!pop.contains(event.target) && event.target !== anchor) closeGifPicker();
+		};
+		const onKey = event => {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				event.stopPropagation();
+				closeGifPicker();
+			}
+		};
+		const onResize = () => closeGifPicker();
+		const onScroll = event => {
+			if (event.target !== grid) closeGifPicker();
+		};
+		const timer = window.setTimeout(() => {
+			document.addEventListener('pointerdown', onPointer, true);
+			document.addEventListener('keydown', onKey);
+			window.addEventListener('resize', onResize);
+			window.addEventListener('scroll', onScroll, true);
+		}, 0);
+		gifPop = pop;
+		gifPopCleanup = () => {
+			disposed = true;
+			window.clearTimeout(timer);
+			if (gifSearchTimer) {
+				window.clearTimeout(gifSearchTimer);
+				gifSearchTimer = 0;
+			}
+			if (abort) {
+				try { abort.abort(); } catch (_) {}
+			}
+			document.removeEventListener('pointerdown', onPointer, true);
+			document.removeEventListener('keydown', onKey);
+			window.removeEventListener('resize', onResize);
+			window.removeEventListener('scroll', onScroll, true);
+		};
+		load(true);
+		searchInput.focus();
 	}
 
 	function onSuggestPointer(event) {
@@ -1688,23 +2085,28 @@
 	}
 
 	function buildMessagePhoto(message) {
-		if (typeof message.image !== 'string' || !message.image) return null;
-		const src = avatarSrc(message.image);
+		let src = '';
+		let isGif = false;
+		if (message.gif && typeof message.gif === 'object') {
+			src = klipyMediaUrl(message.gif.url);
+			isGif = Boolean(src);
+		}
+		if (!src && typeof message.image === 'string' && message.image) src = avatarSrc(message.image);
 		if (!src) return null;
 		const figure = el('div', 'chat-msg-media');
 		const btn = el('button', 'chat-msg-photo-btn');
 		btn.type = 'button';
-		btn.title = 'Open image';
-		const img = el('img', 'chat-msg-photo');
+		btn.title = isGif ? 'Open GIF' : 'Open image';
+		const img = el('img', 'chat-msg-photo' + (isGif ? ' chat-msg-gif' : ''));
 		img.src = src;
-		img.alt = 'Shared image';
+		img.alt = isGif ? (message.gif.title || 'Shared GIF') : 'Shared image';
 		img.loading = 'lazy';
 		img.decoding = 'async';
 		img.addEventListener('error', () => {
 			btn.disabled = true;
-			btn.replaceChildren(el('span', 'chat-msg-photo-error', 'Image could not load.'));
+			btn.replaceChildren(el('span', 'chat-msg-photo-error', isGif ? 'GIF could not load.' : 'Image could not load.'));
 		});
-		btn.addEventListener('click', () => openPhoto(message.image));
+		btn.addEventListener('click', () => openPhoto(isGif ? message.gif.url : message.image));
 		btn.append(img);
 		figure.append(btn);
 		return figure;
@@ -1756,7 +2158,7 @@
 			const badge = el('span', 'chat-tier-badge', message.tier.name.slice(0, 24));
 			const tierColor = normalizeColor(message.tier.color);
 			if (tierColor) badge.style.setProperty('--tier-color', tierColor);
-			badge.title = 'Server tier';
+			badge.title = 'Tier';
 			meta.append(badge);
 		}
 		const time = el('time', 'chat-msg-time');
@@ -2174,35 +2576,37 @@
 			for (const channel of channels) {
 				const roomKey = 'server:' + server.id + ':' + channel.id;
 				const active = currentRoom.kind === 'server' && currentRoom.serverId === server.id && currentRoom.channelId === channel.id;
-				const row = el('div', 'chat-channel-row' + (canManage ? ' has-tools' : ''));
+				const canDelete = serverChannelCanDelete(server, channel) && channels.length > 1;
+				const row = el('div', 'chat-channel-row' + (canManage || canDelete ? ' has-tools' : ''));
 				const btn = el('button', 'chat-channel-link' + (active ? ' is-active' : ''));
 				btn.type = 'button';
 				btn.dataset.roomKey = roomKey;
 				const isVoice = channelType(channel) === 'voice';
-				btn.title = isVoice ? ((channel.topic ? channel.topic + ' · ' : '') + 'Voice channel') : channelModeHint(channel);
+				btn.title = channel.name;
 				btn.append(channelIcon(channel), el('span', 'chat-room-name', channel.name));
 				const lockLabel = isVoice ? '' : channelLockLabel(channel);
 				if (lockLabel) {
 					const lock = el('span', 'chat-channel-lock', lockLabel);
-					lock.title = channelModeHint(channel);
 					btn.append(lock);
 				}
 				btn.addEventListener('click', () => {
 					if (currentRoom.key !== roomKey || !panelView.hidden) switchRoom(serverRoom(server, channel));
 				});
 				row.append(btn);
-				if (canManage) {
+				if (canManage || canDelete) {
 					const tools = el('div', 'chat-channel-tools');
-					const editBtn = el('button', 'chat-channel-tool is-edit');
-					editBtn.type = 'button';
-					editBtn.title = 'Rename or edit channel';
-					editBtn.setAttribute('aria-label', 'Edit channel ' + channel.name);
-					editBtn.addEventListener('click', event => {
-						event.stopPropagation();
-						openServerChannelModal(server, channel);
-					});
-					tools.append(editBtn);
-					if (channels.length > 1) {
+					if (canManage) {
+						const editBtn = el('button', 'chat-channel-tool is-edit');
+						editBtn.type = 'button';
+						editBtn.title = 'Rename or edit channel';
+						editBtn.setAttribute('aria-label', 'Edit channel ' + channel.name);
+						editBtn.addEventListener('click', event => {
+							event.stopPropagation();
+							openServerChannelModal(server, channel);
+						});
+						tools.append(editBtn);
+					}
+					if (canDelete) {
 						const delBtn = el('button', 'chat-channel-tool is-danger is-remove');
 						delBtn.type = 'button';
 						delBtn.title = 'Delete channel';
@@ -2225,17 +2629,17 @@
 		for (const channel of publicChannels) {
 			const roomKey = 'server:public:' + channel.id;
 			const active = currentRoom.kind === 'public' && currentRoom.channelId === channel.id;
-			const row = el('div', 'chat-channel-row' + (canManage ? ' has-tools' : ''));
+			const canDelete = publicChannelCanDelete(channel) && channel.id !== RESTRICTED_CHANNEL_ID && publicChannels.length > 1;
+			const row = el('div', 'chat-channel-row' + (canManage || canDelete ? ' has-tools' : ''));
 				const btn = el('button', 'chat-channel-link' + (active ? ' is-active' : ''));
 			btn.type = 'button';
 			btn.dataset.roomKey = roomKey;
 			const isVoice = channelType(channel) === 'voice';
-			btn.title = isVoice ? ((channel.topic ? channel.topic + ' · ' : '') + 'Voice channel') : ((channel.topic ? channel.topic + ' · ' : '') + channelModeHint(channel));
+			btn.title = channel.name;
 			btn.append(channelIcon(channel), el('span', 'chat-room-name', channel.name));
 			const lockLabel = isVoice ? '' : channelLockLabel(channel);
 			if (lockLabel) {
 				const lock = el('span', 'chat-channel-lock', lockLabel);
-				lock.title = channelModeHint(channel);
 				btn.append(lock);
 			}
 			btn.addEventListener('click', () => {
@@ -2243,18 +2647,20 @@
 				if (currentRoom.key !== room.key || !panelView.hidden) switchRoom(room);
 			});
 			row.append(btn);
-			if (canManage) {
+			if (canManage || canDelete) {
 				const tools = el('div', 'chat-channel-tools');
-				const editBtn = el('button', 'chat-channel-tool is-edit');
-				editBtn.type = 'button';
-				editBtn.title = 'Rename or edit channel';
-				editBtn.setAttribute('aria-label', 'Edit channel ' + channel.name);
-				editBtn.addEventListener('click', event => {
-					event.stopPropagation();
-					openChannelModal(channel);
-				});
-				tools.append(editBtn);
-				if (channel.id !== RESTRICTED_CHANNEL_ID && publicChannels.length > 1) {
+				if (canManage) {
+					const editBtn = el('button', 'chat-channel-tool is-edit');
+					editBtn.type = 'button';
+					editBtn.title = 'Rename or edit channel';
+					editBtn.setAttribute('aria-label', 'Edit channel ' + channel.name);
+					editBtn.addEventListener('click', event => {
+						event.stopPropagation();
+						openChannelModal(channel);
+					});
+					tools.append(editBtn);
+				}
+				if (canDelete) {
 					const delBtn = el('button', 'chat-channel-tool is-danger is-remove');
 					delBtn.type = 'button';
 					delBtn.title = 'Delete channel';
@@ -2319,7 +2725,6 @@
 		dmSection.hidden = !loggedIn || !dmMode || panelOpen;
 		serverSection.hidden = false;
 		newServerBtn.hidden = !loggedIn;
-		refreshBtn.hidden = !loggedIn;
 		if (!loggedIn) {
 			dmFilter = '';
 			dmSearchInput.value = '';
@@ -2445,6 +2850,74 @@
 			if (currentRoom.kind === 'public') currentRoom = makePublicRoom(currentRoom.channelId);
 			renderSidebar();
 		} catch (_) {}
+	}
+
+	function scheduleListsRefresh() {
+		if (listsRefreshTimer) return;
+		listsRefreshTimer = window.setTimeout(() => {
+			listsRefreshTimer = 0;
+			if (me) refreshState({ silent: true });
+			else refreshPublicChannels();
+		}, 100);
+	}
+
+	function scheduleListsReconnect() {
+		clearTimeout(listsRetryTimer);
+		const wait = Math.min(30000, 1000 * 2 ** Math.min(listsRetry, 5));
+		listsRetry += 1;
+		listsRetryTimer = window.setTimeout(() => {
+			listsRetryTimer = 0;
+			if (!document.hidden) openListsSocket();
+		}, wait);
+	}
+
+	function openListsSocket() {
+		if (listsSocket && (listsSocket.readyState === WebSocket.OPEN || listsSocket.readyState === WebSocket.CONNECTING)) return;
+		clearTimeout(listsRetryTimer);
+		listsRetryTimer = 0;
+		let ws;
+		try {
+			ws = new WebSocket(SOCKET_ORIGIN + '/ws-lists');
+		} catch (_) {
+			scheduleListsReconnect();
+			return;
+		}
+		listsSocket = ws;
+		ws.addEventListener('open', () => {
+			if (listsSocket !== ws) return;
+			const reconnected = listsRetry > 0;
+			listsRetry = 0;
+			clearInterval(listsHeartbeat);
+			listsHeartbeat = window.setInterval(() => {
+				if (listsSocket !== ws || ws.readyState !== WebSocket.OPEN) return;
+				try {
+					ws.send('ping');
+				} catch (_) {}
+			}, 25000);
+			if (reconnected) scheduleListsRefresh();
+		});
+		ws.addEventListener('message', event => {
+			if (listsSocket !== ws) return;
+			let data;
+			try {
+				data = JSON.parse(event.data);
+			} catch (_) {
+				return;
+			}
+			if (data && data.type === 'lists_changed') scheduleListsRefresh();
+		});
+		ws.addEventListener('close', () => {
+			if (listsSocket !== ws) return;
+			listsSocket = null;
+			clearInterval(listsHeartbeat);
+			listsHeartbeat = 0;
+			scheduleListsReconnect();
+		});
+		ws.addEventListener('error', () => {
+			try {
+				ws.close();
+			} catch (_) {}
+		});
 	}
 
 	async function logout() {
@@ -2965,7 +3438,6 @@
 			description: editing ? (server.description || '') : '',
 			welcome: editing ? (server.welcome || '') : '',
 			color: editing ? normalizeColor(server.color) : '',
-			tier: editing ? tierInfo(server.tier).id : 0,
 			tiers: editing ? serverTiers(server).map(tier => ({ id: tier.id, name: tier.name, color: tier.color, permissions: [...tier.permissions] })) : [],
 			assignments: editing ? { ...serverTierAssignments(server) } : {}
 		};
@@ -3076,24 +3548,7 @@
 			colorField.append(el('span', 'chat-panel-hint', 'Used for the server header and active channel.'));
 			details.append(colorField);
 
-			const tierSection = addPanelSection(body, 'Server tier', 'Pick a tier for more channels and bigger image uploads.');
-			const tierSelect = el('select');
-			for (const tier of SERVER_TIERS) {
-				const option = el('option', '', `${tier.label} — ${tier.channels} channels, ${tier.mediaMB} MB images`);
-				option.value = String(tier.id);
-				tierSelect.append(option);
-			}
-			tierSelect.value = String(tierInfo(draft.tier).id);
-			tierSelect.addEventListener('change', () => {
-				draft.tier = tierInfo(Number(tierSelect.value)).id;
-				const limit = tierInfo(draft.tier).channels;
-				error = channels.length > limit ? `This tier allows at most ${limit} channels. Remove ${channels.length - limit} first.` : '';
-				notice = '';
-				refreshPanel();
-			});
-			tierSection.append(panelField('Tier', tierSelect, `Up to ${tierInfo(draft.tier).channels} channels and images up to ${tierInfo(draft.tier).mediaMB} MB per message.`));
-
-			const channelSection = addPanelSection(body, 'Channels', `Create text and voice channels for different topics. This tier allows up to ${tierInfo(draft.tier).channels} channels.`);
+			const channelSection = addPanelSection(body, 'Channels', `Create text and voice channels for different topics. Up to ${MAX_SERVER_CHANNELS} channels per server.`);
 			const channelListEl = el('div', 'chat-channel-edit-list');
 			const paintChannels = () => {
 				channelListEl.replaceChildren();
@@ -3190,9 +3645,8 @@
 					refreshPanel();
 					return;
 				}
-				const tierLimit = tierInfo(draft.tier).channels;
-				if (channels.length >= tierLimit) {
-					error = `This tier allows at most ${tierLimit} channels. Raise the server tier or remove a channel first.`;
+				if (channels.length >= MAX_SERVER_CHANNELS) {
+					error = `This server allows at most ${MAX_SERVER_CHANNELS} channels. Remove a channel first.`;
 					refreshPanel();
 					return;
 				}
@@ -3230,7 +3684,7 @@
 				const canChangeMods = serverIsOwner(liveServer);
 				const storedTiers = serverTiers(liveServer);
 				if (canChangeMods) {
-					const tierSection = addPanelSection(body, 'Member tiers', 'Make tiers for your server. Pick a color and permissions for each tier. Tier badges show next to member names. Only the owner can change tiers.');
+					const tierSection = addPanelSection(body, 'Tiers', 'Make tiers for your server. Each tier shows a colored tag next to member names and can give permissions. Only the owner can change tiers.');
 					const tierList = el('div', 'chat-tier-list');
 					const paintTiers = () => {
 						tierList.replaceChildren();
@@ -3310,7 +3764,7 @@
 					tierSection.append(addTierBtn);
 				}
 				const memberSection = addPanelSection(body, 'Members', canChangeMods
-					? `${members.length} member${members.length === 1 ? '' : 's'}. You can assign tiers and make moderators. Moderators can post in moderator-only channels, delete messages, manage channels, and change server settings.`
+					? `${members.length} member${members.length === 1 ? '' : 's'}. You can assign tiers and make moderators. Each tier can add a colored tag and permissions, like deleting messages, posting in moderator-only channels, managing channels, and changing server settings.`
 					: `${members.length} member${members.length === 1 ? '' : 's'}. Only the server owner can change tiers and moderators.`);
 				const list = el('div', 'chat-member-list');
 				paintMembers = () => {
@@ -3329,7 +3783,7 @@
 							const badge = el('span', 'chat-tier-badge', assignedTier.name.slice(0, 24));
 							const color = normalizeColor(assignedTier.color);
 							if (color) badge.style.setProperty('--tier-color', color);
-							badge.title = 'Server tier';
+							badge.title = 'Tier';
 							info.append(badge);
 						}
 						row.append(info);
@@ -3338,7 +3792,7 @@
 							if (draft.tiers.length) {
 								const tierSelect = el('select', 'chat-member-tier-select');
 								tierSelect.title = 'Member tier';
-								tierSelect.setAttribute('aria-label', 'Tier for ' + member.username);
+								tierSelect.setAttribute('aria-label', 'Member tier for ' + member.username);
 								const none = el('option', '', 'No tier');
 								none.value = '';
 								tierSelect.append(none);
@@ -3442,9 +3896,8 @@
 						media: channelType(channel) === 'voice' ? false : channelMediaOn(channel)
 					});
 				}
-				const finalTierLimit = tierInfo(draft.tier).channels;
-				if (finalChannels.length > finalTierLimit) {
-					error = `This server tier allows at most ${finalTierLimit} channels.`;
+				if (finalChannels.length > MAX_SERVER_CHANNELS) {
+					error = `This server allows at most ${MAX_SERVER_CHANNELS} channels.`;
 					errorEl.textContent = error;
 					errorEl.hidden = false;
 					return;
@@ -3461,7 +3914,6 @@
 								description: draft.description,
 								welcome: draft.welcome,
 								color: draft.color,
-								tier: draft.tier,
 								channels: finalChannels.map(channel => ({ name: channel.name, type: channel.type, postMode: channel.postMode, media: channel.media })),
 								image: iconData || ''
 							}
@@ -3481,7 +3933,6 @@
 							description: draft.description,
 							welcome: draft.welcome,
 							color: draft.color,
-							tier: draft.tier,
 							channels: finalChannels.map(channel => channel.id
 								? { id: channel.id, name: channel.name, type: channel.type, postMode: channel.postMode, media: channel.media }
 								: { name: channel.name, type: channel.type, postMode: channel.postMode, media: channel.media })
@@ -3528,7 +3979,7 @@
 				}
 			});
 		};
-		openPanel(editing ? 'Server settings' : 'Create a server', editing ? 'Change the image, details, plan, colors, channels, and member tiers' : 'Set up your server with an image, details, plan, colors, and channels', render);
+		openPanel(editing ? 'Server settings' : 'Create a server', editing ? 'Change the image, details, colors, channels, and tiers' : 'Set up your server with an image, details, colors, and channels', render);
 	}
 
 	function resultServerFallback(server) {
@@ -3986,8 +4437,8 @@
 	}
 
 	function openChannelDeleteConfirm(channel) {
-		if (!isPublicModerator()) return;
-		if (!channel || channel.id === RESTRICTED_CHANNEL_ID) {
+		if (!channel || !publicChannelCanDelete(channel)) return;
+		if (channel.id === RESTRICTED_CHANNEL_ID) {
 			showNote('The ' + RESTRICTED_CHANNEL_ID + ' channel cannot be deleted.', true);
 			return;
 		}
@@ -4110,8 +4561,8 @@
 
 	function openServerChannelDeleteConfirm(server, channel) {
 		if (!me || !server || !channel) return;
-		if (!serverCanManageChannels(server)) {
-			showNote('You do not have permission to manage channels in this server.', true);
+		if (!serverChannelCanDelete(server, channel)) {
+			showNote('You do not have permission to delete this channel in this server.', true);
 			return;
 		}
 		if (serverChannelsOf(server).length <= 1) {
@@ -4172,6 +4623,275 @@
 		}
 	}
 
+	function loadVoiceVisualStyle() {
+		try {
+			return localStorage.getItem(VOICE_VISUAL_KEY) === 'spectrogram' ? 'spectrogram' : 'waveform';
+		} catch (_) {
+			return 'waveform';
+		}
+	}
+
+	function saveVoiceVisualStyle() {
+		try {
+			localStorage.setItem(VOICE_VISUAL_KEY, voice.visualStyle === 'spectrogram' ? 'spectrogram' : 'waveform');
+		} catch (_) {}
+	}
+
+	function parseCssRgb(value) {
+		const text = String(value || '').trim();
+		let match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text);
+		if (match) {
+			let hex = match[1];
+			if (hex.length === 3) hex = hex.split('').map(ch => ch + ch).join('');
+			return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+		}
+		match = /^rgba?\(([^)]+)\)$/i.exec(text);
+		if (match) {
+			const parts = match[1].split(',').map(part => parseFloat(part));
+			if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) {
+				return [Math.round(parts[0]), Math.round(parts[1]), Math.round(parts[2])];
+			}
+		}
+		match = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*[\d.]+)?\)$/i.exec(text);
+		if (match) {
+			return [Math.round(parseFloat(match[1]) * 255), Math.round(parseFloat(match[2]) * 255), Math.round(parseFloat(match[3]) * 255)];
+		}
+		return null;
+	}
+
+	function resolveVoiceAccent() {
+		try {
+			for (const node of [document.body, document.documentElement]) {
+				const raw = getComputedStyle(node).getPropertyValue('--accent').trim();
+				const parsed = parseCssRgb(raw);
+				if (parsed) return parsed;
+			}
+			const probe = el('span');
+			probe.style.backgroundColor = 'var(--accent, #7fe3a1)';
+			probe.style.display = 'none';
+			document.body.append(probe);
+			const value = getComputedStyle(probe).backgroundColor;
+			probe.remove();
+			return parseCssRgb(value) || [127, 227, 161];
+		} catch (_) {
+			return [127, 227, 161];
+		}
+	}
+
+	function ensureVoiceAudioContext() {
+		if (voice.audioCtx && voice.audioCtx.state !== 'closed') return voice.audioCtx;
+		const Ctx = window.AudioContext || window.webkitAudioContext;
+		if (!Ctx) return null;
+		try {
+			voice.audioCtx = new Ctx();
+		} catch (_) {
+			voice.audioCtx = null;
+		}
+		return voice.audioCtx;
+	}
+
+	function resumeVoiceAudioContext() {
+		const ctx = voice.audioCtx;
+		if (!ctx || ctx.state !== 'suspended') return;
+		try {
+			const playing = ctx.resume();
+			if (playing && typeof playing.catch === 'function') playing.catch(() => {});
+		} catch (_) {}
+	}
+
+	function removeVoiceAnalyser(key) {
+		const entry = voice.analysers.get(key);
+		if (!entry) return;
+		try { entry.source.disconnect(); } catch (_) {}
+		try { entry.analyser.disconnect(); } catch (_) {}
+		voice.analysers.delete(key);
+	}
+
+	function setupVoiceAnalyser(key, stream) {
+		removeVoiceAnalyser(key);
+		const ctx = ensureVoiceAudioContext();
+		if (!ctx || !stream || typeof ctx.createMediaStreamSource !== 'function') return;
+		try {
+			const source = ctx.createMediaStreamSource(stream);
+			const analyser = ctx.createAnalyser();
+			analyser.fftSize = 256;
+			analyser.smoothingTimeConstant = 0.72;
+			source.connect(analyser);
+			voice.analysers.set(key, {
+				source,
+				analyser,
+				time: new Float32Array(analyser.fftSize),
+				freq: new Uint8Array(analyser.frequencyBinCount)
+			});
+		} catch (_) {}
+	}
+
+	function buildVoiceActivity(card, key) {
+		const wrap = el('div', 'chat-voice-activity');
+		wrap.setAttribute('aria-hidden', 'true');
+		let stored = voice.histories.get(key);
+		if (voice.visualStyle === 'spectrogram') {
+			const canvas = el('canvas', 'chat-voice-spectrogram');
+			canvas.width = 140;
+			canvas.height = 28;
+			wrap.append(canvas);
+			if (!stored || stored.kind !== 'spectrogram') {
+				stored = { kind: 'spectrogram', data: [] };
+				voice.histories.set(key, stored);
+			}
+			return {
+				root: wrap,
+				node: { key, kind: 'spectrogram', card, canvas, ctx: canvas.getContext('2d'), lastPaint: 0 }
+			};
+		}
+		const wave = el('div', 'chat-voice-waveform');
+		const bars = [];
+		for (let index = 0; index < VOICE_WAVE_BARS; index += 1) {
+			const bar = el('span', 'chat-voice-wave-bar');
+			bar.style.transform = 'scaleY(0.12)';
+			wave.append(bar);
+			bars.push(bar);
+		}
+		wrap.append(wave);
+		if (!stored || stored.kind !== 'waveform' || !stored.data || stored.data.length !== VOICE_WAVE_BARS) {
+			stored = { kind: 'waveform', data: new Float32Array(VOICE_WAVE_BARS) };
+			voice.histories.set(key, stored);
+		}
+		return {
+			root: wrap,
+			node: { key, kind: 'waveform', card, bars, heights: stored.data }
+		};
+	}
+
+	function stopVoiceMeter() {
+		if (voice.frames) cancelAnimationFrame(voice.frames);
+		voice.frames = 0;
+	}
+
+	function ensureVoiceMeter() {
+		if (!voice.joined || !isVoiceRoom() || !voice.nodes.size) {
+			stopVoiceMeter();
+			return;
+		}
+		if (!voice.frames) voice.frames = requestAnimationFrame(voiceMeterTick);
+	}
+
+	function voiceMeterTick(now) {
+		voice.frames = 0;
+		if (!voice.joined || !isVoiceRoom() || !voice.nodes.size) return;
+		updateVoiceMeterFrame(now);
+		voice.frames = requestAnimationFrame(voiceMeterTick);
+	}
+
+	function updateVoiceWaveform(node, timeData, silent) {
+		const count = node.bars.length;
+		let peak = 0;
+		let rms = 0;
+		if (timeData && timeData.length && !silent) {
+			let sum = 0;
+			for (let index = 0; index < timeData.length; index += 1) sum += timeData[index] * timeData[index];
+			rms = Math.sqrt(sum / timeData.length);
+			const size = Math.max(1, Math.floor(timeData.length / count));
+			for (let barIndex = 0; barIndex < count; barIndex += 1) {
+				let max = 0;
+				const start = barIndex * size;
+				const end = Math.min(timeData.length, start + size);
+				for (let sample = start; sample < end; sample += 1) {
+					const value = Math.abs(timeData[sample]);
+					if (value > max) max = value;
+				}
+				const target = Math.min(1, Math.pow(max * 7, 0.75));
+				const current = node.heights[barIndex];
+				const next = target > current ? current + (target - current) * 0.65 : current + (target - current) * 0.16;
+				node.heights[barIndex] = next;
+				node.bars[barIndex].style.transform = 'scaleY(' + Math.max(0.12, next).toFixed(3) + ')';
+				if (next > peak) peak = next;
+			}
+		} else {
+			for (let barIndex = 0; barIndex < count; barIndex += 1) {
+				const next = node.heights[barIndex] * 0.72;
+				node.heights[barIndex] = next;
+				node.bars[barIndex].style.transform = 'scaleY(' + Math.max(0.12, next).toFixed(3) + ')';
+				if (next > peak) peak = next;
+			}
+		}
+		const speaking = !silent && rms > 0.012 && peak > 0.16;
+		node.card.classList.toggle('is-speaking', speaking);
+	}
+
+	function updateVoiceSpectrogram(node, freqData, silent, now) {
+		const canvas = node.canvas;
+		const ctx = node.ctx;
+		if (!ctx) return;
+		if (!node.lastPaint) node.lastPaint = now;
+		if (now - node.lastPaint < 60) return;
+		node.lastPaint = now;
+		const width = canvas.width;
+		const height = canvas.height;
+		try {
+			ctx.globalCompositeOperation = 'copy';
+			ctx.drawImage(canvas, -1, 0);
+			ctx.globalCompositeOperation = 'source-over';
+		} catch (_) {}
+		const accent = voice.accentRgb || [127, 227, 161];
+		const bands = VOICE_SPECTRO_BANDS;
+		const usable = freqData ? Math.min(freqData.length - 1, 104) : 0;
+		let level = 0;
+		for (let band = 0; band < bands; band += 1) {
+			let value = 0;
+			if (freqData && !silent && usable > 0) {
+				const startBin = Math.max(1, Math.floor(Math.pow(band / bands, 1.65) * usable));
+				const endBin = Math.max(startBin + 1, Math.min(freqData.length, Math.floor(Math.pow((band + 1) / bands, 1.65) * usable) + 1));
+				let max = 0;
+				let sum = 0;
+				let count = 0;
+				for (let bin = startBin; bin < endBin; bin += 1) {
+					const sample = freqData[bin];
+					if (sample > max) max = sample;
+					sum += sample;
+					count += 1;
+				}
+				value = count ? (max * 0.55 + (sum / count) * 0.45) / 255 : 0;
+				if (value > level) level = value;
+			}
+			const alpha = 0.05 + Math.min(1, value * 2.4) * 0.92;
+			ctx.fillStyle = 'rgba(' + accent[0] + ',' + accent[1] + ',' + accent[2] + ',' + alpha.toFixed(3) + ')';
+			const y0 = Math.round((bands - 1 - band) * height / bands);
+			const y1 = Math.round((bands - band) * height / bands);
+			ctx.fillRect(width - 1, y0, 1, Math.max(1, y1 - y0));
+		}
+		node.card.classList.toggle('is-speaking', !silent && level > 0.1);
+	}
+
+	function updateVoiceMeterFrame(now) {
+		const meterTime = typeof now === 'number' ? now : performance.now();
+		if (voice.audioCtx && voice.audioCtx.state === 'suspended' && meterTime - voice.lastResume > 1000) {
+			voice.lastResume = meterTime;
+			resumeVoiceAudioContext();
+		}
+		for (const node of voice.nodes.values()) {
+			if (!node || !node.card || !node.card.isConnected) continue;
+			const isLocal = node.key === 'local';
+			const peer = isLocal ? null : voice.peers.find(item => item && item.connId === node.key);
+			const silent = Boolean((isLocal && voice.muted) || (peer && peer.muted));
+			const entry = voice.analysers.get(node.key);
+			let timeData = null;
+			let freqData = null;
+			if (entry && !silent) {
+				try {
+					entry.analyser.getFloatTimeDomainData(entry.time);
+					timeData = entry.time;
+					if (node.kind === 'spectrogram') {
+						entry.analyser.getByteFrequencyData(entry.freq);
+						freqData = entry.freq;
+					}
+				} catch (_) {}
+			}
+			if (node.kind === 'waveform') updateVoiceWaveform(node, timeData, silent);
+			else updateVoiceSpectrogram(node, freqData, silent, meterTime);
+		}
+	}
+
 	function removeVoicePeer(connId) {
 		const pc = voice.pcs.get(connId);
 		if (pc) {
@@ -4193,6 +4913,7 @@
 			audio.remove();
 			voice.audios.delete(connId);
 		}
+		removeVoiceAnalyser(connId);
 	}
 
 	function resetVoicePeers() {
@@ -4202,7 +4923,16 @@
 	}
 
 	function teardownVoice() {
+		stopVoiceMeter();
 		resetVoicePeers();
+		removeVoiceAnalyser('local');
+		for (const key of [...voice.analysers.keys()]) removeVoiceAnalyser(key);
+		if (voice.audioCtx) {
+			try { voice.audioCtx.close(); } catch (_) {}
+			voice.audioCtx = null;
+		}
+		voice.histories.clear();
+		voice.nodes.clear();
 		if (voice.localStream) {
 			voice.localStream.getTracks().forEach(track => {
 				try {
@@ -4231,6 +4961,7 @@
 		}
 		audio.srcObject = stream;
 		audio.muted = voice.deafened;
+		setupVoiceAnalyser(connId, stream);
 		const playing = audio.play();
 		if (playing && typeof playing.catch === 'function') playing.catch(() => {});
 	}
@@ -4361,6 +5092,8 @@
 		const roomKey = currentRoom.key;
 		voice.joining = true;
 		voice.error = '';
+		ensureVoiceAudioContext();
+		resumeVoiceAudioContext();
 		renderVoiceRoom();
 		try {
 			const stream = await navigator.mediaDevices.getUserMedia({
@@ -4379,6 +5112,7 @@
 			stream.getAudioTracks().forEach(track => {
 				track.enabled = true;
 			});
+			setupVoiceAnalyser('local', stream);
 			if (isOpen()) sendVoice({ type: 'voice_join' });
 			syncVoicePeers();
 			renderVoiceRoom();
@@ -4421,6 +5155,8 @@
 
 	function renderVoiceRoom() {
 		if (!isVoiceRoom()) return;
+		voice.nodes.clear();
+		voice.accentRgb = resolveVoiceAccent();
 		messageList.querySelectorAll('.chat-msg, .chat-dm-home, .chat-voice-panel').forEach(node => node.remove());
 		emptyEl.hidden = true;
 		emptyEl.textContent = '';
@@ -4456,7 +5192,23 @@
 		deafenBtn.type = 'button';
 		deafenBtn.disabled = !voice.joined;
 		deafenBtn.addEventListener('click', toggleVoiceDeafen);
-		controls.append(muteBtn, deafenBtn);
+		const visualWrap = el('label', 'chat-voice-visual');
+		visualWrap.append(el('span', 'chat-voice-visual-label', 'Voice visual'));
+		const visualSelect = el('select', 'chat-voice-visual-select');
+		visualSelect.setAttribute('aria-label', 'Voice visual');
+		for (const [value, label] of [['waveform', 'Waveform'], ['spectrogram', 'Spectrogram']]) {
+			const option = el('option', '', label);
+			option.value = value;
+			visualSelect.append(option);
+		}
+		visualSelect.value = voice.visualStyle;
+		visualSelect.addEventListener('change', () => {
+			voice.visualStyle = visualSelect.value === 'spectrogram' ? 'spectrogram' : 'waveform';
+			saveVoiceVisualStyle();
+			renderVoiceRoom();
+		});
+		visualWrap.append(visualSelect);
+		controls.append(muteBtn, deafenBtn, visualWrap);
 		panel.append(controls);
 		const people = Array.isArray(voice.peers) ? voice.peers : [];
 		const peopleWrap = el('div', 'chat-voice-people');
@@ -4482,8 +5234,12 @@
 					nameRow.append(badge);
 				}
 				meta.append(nameRow);
+				const activityKey = isSelf ? 'local' : (peer && typeof peer.connId === 'string' ? peer.connId : '');
+				const activity = buildVoiceActivity(card, activityKey);
+				meta.append(activity.root);
 				meta.append(el('span', 'chat-voice-person-state', peer && peer.muted ? 'Muted' : 'Connected'));
 				card.append(meta);
+				if (activityKey) voice.nodes.set(activityKey, activity.node);
 				grid.append(card);
 			}
 			peopleWrap.append(grid);
@@ -4491,6 +5247,7 @@
 		panel.append(peopleWrap);
 		panel.append(el('p', 'chat-voice-hint', 'Voice uses your microphone. Everyone in this voice channel can hear you.'));
 		messageList.append(panel);
+		ensureVoiceMeter();
 	}
 
 	function scheduleReconnect(run) {
@@ -4827,7 +5584,13 @@
 	emojiBtn.addEventListener('click', () => {
 		if (messageInput.disabled) return;
 		closeEmojiSuggest();
+		closeGifPicker();
 		openEmojiPicker(emojiBtn, insertEmojiIntoMessage);
+	});
+	gifBtn.addEventListener('click', () => {
+		if (gifBtn.disabled || messageInput.disabled) return;
+		closeEmojiSuggest();
+		openGifPicker(gifBtn);
 	});
 	attachBtn.addEventListener('click', () => {
 		if (attachBtn.disabled) return;
@@ -4878,12 +5641,12 @@
 		const target = event.target instanceof Element ? event.target : null;
 		if (!target) return;
 		if (emojiPop && !target.closest('.chat-emoji-pop') && !target.closest('#chatEmojiBtn')) closeEmojiPicker();
+		if (gifPop && !target.closest('.chat-gif-pop') && !target.closest('#chatGifBtn')) closeGifPicker();
 		if (target.closest('#chatShell button, #chatShell textarea, #chatShell input, #chatShell select, #chatShell a, #chatModal button, #chatModal input, #chatModal a, .chat-emoji-pop button, .chat-emoji-pop input')) {
 			event.stopImmediatePropagation();
 		}
 	}, true);
 	panelBack.addEventListener('click', closePanel);
-	refreshBtn.addEventListener('click', () => refreshState());
 	modalClose.addEventListener('click', closeModal);
 	modal.addEventListener('click', event => {
 		if (event.target === modal) closeModal();
@@ -4891,6 +5654,7 @@
 	document.addEventListener('keydown', event => {
 		if (event.key !== 'Escape') return;
 		if (suggestPop) closeEmojiSuggest();
+		else if (gifPop) closeGifPicker();
 		else if (emojiPop) closeEmojiPicker();
 		else if (!modal.hidden) closeModal();
 		else if (!panelView.hidden) closePanel();
@@ -4917,22 +5681,23 @@
 		renderSidebar();
 		updateSendState();
 		switchRoom(publicHomeRoom());
-		window.setInterval(() => {
-			if (document.hidden) return;
-			if (me) refreshState({ silent: true });
-			refreshPublicChannels();
-		}, 15000);
+		openListsSocket();
 		window.addEventListener('focus', () => {
+			openListsSocket();
 			refreshExplicitPreference();
 			if (me) refreshState({ silent: true });
 			refreshPublicChannels();
 		});
-		window.addEventListener('pageshow', refreshExplicitPreference);
+		window.addEventListener('pageshow', () => {
+			refreshExplicitPreference();
+			openListsSocket();
+		});
 		window.addEventListener('storage', event => {
 			if (event.key === SETTINGS_KEY || event.key === null) refreshExplicitPreference();
 		});
 		document.addEventListener('visibilitychange', () => {
 			if (document.hidden) return;
+			openListsSocket();
 			refreshExplicitPreference();
 			if (me) refreshState({ silent: true });
 			refreshPublicChannels();

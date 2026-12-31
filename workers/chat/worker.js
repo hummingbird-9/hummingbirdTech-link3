@@ -11,15 +11,10 @@ const MAX_PAYLOAD = 20000;
 const MAX_AVATAR_DATA = 120000;
 const MAX_SERVER_ICON_DATA = 120000;
 const MAX_SERVER_TIERS = 12;
+const MAX_SERVER_CHANNELS = 60;
 const TIER_PERMISSIONS = Object.freeze(["moderate", "channels", "settings"]);
 const PUBLIC_VOICE_SEEDED_KEY = "public:voice-seeded";
-const SERVER_TIERS = Object.freeze([
-	{ id: 0, label: "Starter", maxChannels: 12, mediaBytes: 1 * 1024 * 1024 },
-	{ id: 1, label: "Bronze", maxChannels: 20, mediaBytes: 2 * 1024 * 1024 },
-	{ id: 2, label: "Silver", maxChannels: 36, mediaBytes: 4 * 1024 * 1024 },
-	{ id: 3, label: "Gold", maxChannels: 60, mediaBytes: 8 * 1024 * 1024 }
-]);
-const MAX_UPLOAD_BYTES = SERVER_TIERS[SERVER_TIERS.length - 1].mediaBytes;
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MEDIA_BYTES = 2 * 1024 * 1024;
 const UPLOAD_CHUNK_CHARS = 100000;
 const MAX_UPLOAD_CHUNKS = Math.ceil((MAX_UPLOAD_BYTES * 4 / 3 + 4) / UPLOAD_CHUNK_CHARS);
@@ -54,6 +49,7 @@ const GUEST_ACCOUNT_NAME_MESSAGE = "That name belongs to an account. Log in with
 const GUEST_DUPLICATE_MESSAGE = "Someone in chat is already using that name. Pick another name.";
 const GUEST_SIGNUP_MESSAGE = "Someone in chat is using that name right now. Pick another username.";
 const BLOCKED_WORDS = Array.isArray(bannedWords.words) ? bannedWords.words : [];
+const GIF_MEDIA_HOSTS = Object.freeze(["static.klipy.com", "static1.klipy.com", "static2.klipy.com"]);
 
 const LEET = {
 	a: "a4@",
@@ -236,8 +232,34 @@ function cleanReplyText(message) {
 	if (!message) return "";
 	if (message.explicit === true) return "Hidden message";
 	const text = String(message.text ?? "").replace(/\s+/g, " ").trim().slice(0, 140);
+	if (!text && message.gif) return "GIF";
 	if (!text && message.image) return "Photo";
 	return text;
+}
+
+function klipyMediaUrl(value) {
+	if (typeof value !== "string") return "";
+	const raw = value.trim();
+	if (!raw || raw.length > 1200) return "";
+	try {
+		const url = new URL(raw);
+		if (url.protocol !== "https:" || !GIF_MEDIA_HOSTS.includes(url.hostname)) return "";
+		return raw;
+	} catch (_) {
+		return "";
+	}
+}
+
+function cleanGif(value) {
+	if (!value || typeof value !== "object") return null;
+	const url = klipyMediaUrl(value.url);
+	if (!url) return null;
+	const width = Math.min(4000, Math.max(0, Math.round(Number(value.width) || 0)));
+	const height = Math.min(4000, Math.max(0, Math.round(Number(value.height) || 0)));
+	if (!width || !height) return null;
+	const title = String(value.title ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+	const slug = typeof value.slug === "string" ? value.slug.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80) : "";
+	return { url, width, height, title, slug };
 }
 
 function cleanServerName(value) {
@@ -374,16 +396,6 @@ function normalizeChannelType(value) {
 	return value === "voice" ? "voice" : "text";
 }
 
-function normalizeTier(value) {
-	const id = Number(value);
-	return SERVER_TIERS.some(tier => tier.id === id) ? id : 0;
-}
-
-function tierInfo(value) {
-	const id = normalizeTier(value);
-	return SERVER_TIERS.find(tier => tier.id === id) || SERVER_TIERS[0];
-}
-
 function formatMb(bytes) {
 	const mb = bytes / (1024 * 1024);
 	return (Number.isInteger(mb) ? String(mb) : mb.toFixed(1)) + " MB";
@@ -418,7 +430,8 @@ function normalizePublicChannel(value) {
 		restricted,
 		type,
 		postMode: type === "voice" ? "all" : restricted ? "mods" : settings.postMode,
-		media: type === "voice" ? false : settings.media
+		media: type === "voice" ? false : settings.media,
+		createdBy: cleanUid(value.createdBy) || undefined
 	};
 }
 
@@ -445,7 +458,14 @@ function serverChannels(server) {
 			.filter(channel => channel && typeof channel.id === "string" && typeof channel.name === "string" && channel.name)
 			.map(channel => {
 				const settings = channelSettings(channel, null);
-				return { id: channel.id, name: channel.name, type: settings.type, postMode: settings.postMode, media: settings.media };
+				return {
+					id: channel.id,
+					name: channel.name,
+					type: settings.type,
+					postMode: settings.postMode,
+					media: settings.media,
+					createdBy: cleanUid(channel.createdBy) || undefined
+				};
 			})
 		: [];
 	return list.length ? list : [{ id: "general", name: "general", type: "text", postMode: "all", media: true }];
@@ -838,7 +858,13 @@ export class ChatRoom {
 		const id = cleanId(data.id);
 		const text = cleanText(data.text);
 		const imageId = cleanUid(String(data.imageId ?? ""));
-		if (!text && !imageId) {
+		const rawGif = data.gif !== undefined && data.gif !== null;
+		const gif = rawGif ? cleanGif(data.gif) : null;
+		if (rawGif && !gif) {
+			this.sendError(ws, "That GIF is not supported.", id);
+			return;
+		}
+		if (!text && !imageId && !gif) {
 			this.sendError(ws, "Write a message or add an image first.", id);
 			return;
 		}
@@ -885,6 +911,16 @@ export class ChatRoom {
 				return;
 			}
 		}
+		if (gif) {
+			if (!state.uid) {
+				this.sendError(ws, "Log in to send GIFs.", id);
+				return;
+			}
+			if (!rules.canMedia) {
+				this.sendError(ws, rules.mediaError || "Media attachments are turned off in that channel.", id);
+				return;
+			}
+		}
 		const blocked = text ? containsBlocked(text) : false;
 		if (blocked && data.explicit !== true) {
 			this.sendError(ws, FILTER_MESSAGE, id);
@@ -920,6 +956,7 @@ export class ChatRoom {
 			message.image = rules.image.url;
 			message.imageId = imageId;
 		}
+		if (gif) message.gif = gif;
 		if (blocked) message.explicit = true;
 		if (color) message.color = color;
 		if (font) message.font = font;
@@ -1074,11 +1111,51 @@ export class ChatData {
 	}
 
 	async fetch(request) {
+		const url = new URL(request.url);
+		if (url.pathname === "/lists-ws") return this.openListsSocket(request);
 		try {
 			return await this.route(request);
 		} catch (_) {
 			return errorResponse(500, "Something went wrong. Try again.");
 		}
+	}
+
+	openListsSocket(request) {
+		if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+			return new Response("Expected a WebSocket upgrade.", { status: 426 });
+		}
+		const [client, server] = Object.values(new WebSocketPair());
+		this.ctx.acceptWebSocket(server);
+		server.send(JSON.stringify({ type: "lists_ready" }));
+		return new Response(null, { status: 101, webSocket: client });
+	}
+
+	broadcastListsChanged() {
+		const raw = JSON.stringify({ type: "lists_changed" });
+		for (const client of this.ctx.getWebSockets()) {
+			try {
+				client.send(raw);
+			} catch (_) {}
+		}
+	}
+
+	async webSocketMessage(ws, raw) {
+		if (raw !== "ping") return;
+		try {
+			ws.send("pong");
+		} catch (_) {}
+	}
+
+	async webSocketClose(ws) {
+		try {
+			ws.close(1000, "Connection closed.");
+		} catch (_) {}
+	}
+
+	async webSocketError(ws) {
+		try {
+			ws.close(1011, "WebSocket error.");
+		} catch (_) {}
 	}
 
 	async auth(request) {
@@ -1139,7 +1216,6 @@ export class ChatData {
 			color: server.color || "",
 			welcome: server.welcome || "",
 			channels: serverChannels(server),
-			tier: normalizeTier(server.tier),
 			icon: serverIconUrl(server.id, icon),
 			moderators,
 			tiers,
@@ -1228,7 +1304,6 @@ export class ChatData {
 			media: true,
 			channelName: "",
 			uploadBytes: DEFAULT_MEDIA_BYTES,
-			tier: 0,
 			postError: "",
 			mediaError: ""
 		};
@@ -1283,8 +1358,7 @@ export class ChatData {
 				result.channelName = channel.name;
 				result.postError = `#${channel.name} is a voice channel.`;
 				result.mediaError = `#${channel.name} is a voice channel.`;
-				result.tier = normalizeTier(server.tier);
-				result.uploadBytes = tierInfo(server.tier).mediaBytes;
+				result.uploadBytes = MAX_UPLOAD_BYTES;
 				return result;
 			}
 			const postMode = normalizePostMode(channel.postMode, "all");
@@ -1295,8 +1369,7 @@ export class ChatData {
 			result.channelName = channel.name;
 			result.canPost = canPost;
 			result.canMedia = result.media;
-			result.tier = normalizeTier(server.tier);
-			result.uploadBytes = tierInfo(server.tier).mediaBytes;
+			result.uploadBytes = MAX_UPLOAD_BYTES;
 			if (!canPost) {
 				result.postError = postMode === "none" ? `#${channel.name} is read-only.` : `Only moderators can post in #${channel.name}.`;
 			}
@@ -1558,9 +1631,10 @@ export class ChatData {
 				return errorResponse(409, "A channel with that name already exists.");
 			}
 			const settings = channelSettings(body, null);
-			const channel = { id: crypto.randomUUID(), name, topic, restricted: false, type: settings.type, postMode: settings.postMode, media: settings.media };
+			const channel = { id: crypto.randomUUID(), name, topic, restricted: false, type: settings.type, postMode: settings.postMode, media: settings.media, createdBy: user.id };
 			channels.push(channel);
 			await storage.put(PUBLIC_CHANNELS_KEY, channels);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, channel, channels }, 201);
 		}
 
@@ -1588,23 +1662,28 @@ export class ChatData {
 			channel.postMode = channel.type === "voice" ? "all" : channel.restricted ? "mods" : settings.postMode;
 			channel.media = channel.type === "voice" ? false : settings.media;
 			await storage.put(PUBLIC_CHANNELS_KEY, channels);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, channel, channels });
 		}
 
 		if (method === "POST" && path === "/public/channels/delete") {
-			if (!isPublicModerator(user.username)) {
-				return errorResponse(403, `Only ${PUBLIC_MOD_USERNAME} can manage public channels.`);
-			}
 			const id = String(body.id ?? "");
-			if (id === RESTRICTED_CHANNEL_ID) {
-				return errorResponse(400, "The website-updates channel cannot be deleted.");
-			}
 			const channels = await this.getPublicChannels();
 			const index = channels.findIndex(item => item.id === id);
 			if (index < 0) return errorResponse(404, "That channel no longer exists.");
+			const channel = channels[index];
+			const canManage = isPublicModerator(user.username);
+			const isCreator = Boolean(channel.createdBy && channel.createdBy === user.id);
+			if (!canManage && !isCreator) {
+				return errorResponse(403, `Only ${PUBLIC_MOD_USERNAME} can manage public channels.`);
+			}
+			if (id === RESTRICTED_CHANNEL_ID) {
+				return errorResponse(400, "The website-updates channel cannot be deleted.");
+			}
 			if (channels.length <= 1) return errorResponse(400, "Keep at least one public channel.");
 			channels.splice(index, 1);
 			await storage.put(PUBLIC_CHANNELS_KEY, channels);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, id, channels });
 		}
 
@@ -1617,18 +1696,18 @@ export class ChatData {
 			if (problem) return errorResponse(400, problem);
 			const name = cleanChannelName(body.name);
 			const channels = serverChannels(server);
-			const limit = tierInfo(server.tier).maxChannels;
-			if (channels.length >= limit) {
-				return errorResponse(400, `This server tier allows at most ${limit} channels.`);
+			if (channels.length >= MAX_SERVER_CHANNELS) {
+				return errorResponse(400, `This server allows at most ${MAX_SERVER_CHANNELS} channels.`);
 			}
 			if (channels.some(channel => channel.name.toLowerCase() === name.toLowerCase())) {
 				return errorResponse(409, "A channel with that name already exists.");
 			}
 			const settings = channelSettings(body, null);
-			const channel = { id: crypto.randomUUID(), name, type: settings.type, postMode: settings.postMode, media: settings.media };
+			const channel = { id: crypto.randomUUID(), name, type: settings.type, postMode: settings.postMode, media: settings.media, createdBy: user.id };
 			channels.push(channel);
 			server.channels = channels;
 			await storage.put(`server:${server.id}`, server);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, channel, server: await this.serverView(server) }, 201);
 		}
 
@@ -1654,6 +1733,7 @@ export class ChatData {
 			channel.media = settings.media;
 			server.channels = channels;
 			await storage.put(`server:${server.id}`, server);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, channel, server: await this.serverView(server) });
 		}
 
@@ -1661,15 +1741,19 @@ export class ChatData {
 			const serverId = String(body.serverId ?? "");
 			const server = await storage.get(`server:${serverId}`);
 			if (!server) return errorResponse(404, "That server does not exist.");
-			if (!serverTierPermission(server, user.id, "channels")) return errorResponse(403, "You do not have permission to manage channels in this server.");
 			const id = String(body.id ?? "");
 			const channels = serverChannels(server);
 			const index = channels.findIndex(item => item.id === id);
 			if (index < 0) return errorResponse(404, "That channel no longer exists.");
+			const channel = channels[index];
+			const canManage = serverTierPermission(server, user.id, "channels");
+			const isCreator = Boolean(channel.createdBy && channel.createdBy === user.id) && await this.isMember(user.id, serverId);
+			if (!canManage && !isCreator) return errorResponse(403, "You do not have permission to delete this channel in this server.");
 			if (channels.length <= 1) return errorResponse(400, "A server needs at least one channel.");
 			channels.splice(index, 1);
 			server.channels = channels;
 			await storage.put(`server:${server.id}`, server);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, id, server: await this.serverView(server) });
 		}
 
@@ -1677,6 +1761,7 @@ export class ChatData {
 			const image = typeof body.image === "string" ? body.image : "";
 			if (!image) {
 				await storage.delete("avatar:" + user.id);
+				this.broadcastListsChanged();
 				return jsonResponse({ ok: true, avatar: "" });
 			}
 			if (image.length > MAX_AVATAR_DATA) {
@@ -1686,6 +1771,7 @@ export class ChatData {
 			if (!match) return errorResponse(400, "Use a PNG, JPG, or WebP image.");
 			const record = { type: "image/" + match[1], data: match[2], v: Date.now() };
 			await storage.put("avatar:" + user.id, record);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, avatar: avatarUrl(user.id, record) });
 		}
 
@@ -1698,6 +1784,7 @@ export class ChatData {
 			}
 			const profile = { color, font, status };
 			await storage.put("profile:" + user.id, profile);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, profile });
 		}
 
@@ -1759,13 +1846,11 @@ export class ChatData {
 				const channelName = cleanChannelName(rawName);
 				if (channels.some(existing => existing.name.toLowerCase() === channelName.toLowerCase())) continue;
 				const settings = channelSettings(item && typeof item === "object" ? item : {}, null);
-				channels.push({ id: crypto.randomUUID(), name: channelName, type: settings.type, postMode: settings.postMode, media: settings.media });
+				channels.push({ id: crypto.randomUUID(), name: channelName, type: settings.type, postMode: settings.postMode, media: settings.media, createdBy: user.id });
 			}
-			if (!channels.length) channels.push({ id: crypto.randomUUID(), name: "general", type: "text", postMode: "all", media: true });
-			const tier = normalizeTier(body.tier);
-			const limit = tierInfo(tier).maxChannels;
-			if (channels.length > limit) {
-				return errorResponse(400, `Use at most ${limit} channels.`);
+			if (!channels.length) channels.push({ id: crypto.randomUUID(), name: "general", type: "text", postMode: "all", media: true, createdBy: user.id });
+			if (channels.length > MAX_SERVER_CHANNELS) {
+				return errorResponse(400, `Use at most ${MAX_SERVER_CHANNELS} channels.`);
 			}
 			let iconRecord = null;
 			if (typeof body.image === "string" && body.image) {
@@ -1780,7 +1865,6 @@ export class ChatData {
 				description,
 				color,
 				welcome,
-				tier,
 				channels,
 				createdAt: Date.now()
 			};
@@ -1793,6 +1877,7 @@ export class ChatData {
 				joinedAt: server.createdAt
 			});
 			await storage.put(`userv:${user.id}:${server.id}`, { serverId: server.id });
+			this.broadcastListsChanged();
 			return jsonResponse({ server: await this.serverView(server) }, 201);
 		}
 
@@ -1809,7 +1894,6 @@ export class ChatData {
 			const welcome = cleanServerText(body.welcome, 120);
 			if (welcome && containsBlocked(welcome)) return errorResponse(400, "Keep the welcome message PG-13 and try again.");
 			const color = normalizeColor(body.color);
-			const tier = body.tier === undefined ? normalizeTier(server.tier) : normalizeTier(body.tier);
 			const currentChannels = serverChannels(server);
 			const rawChannels = Array.isArray(body.channels) ? body.channels : currentChannels;
 			const nextChannels = [];
@@ -1824,18 +1908,17 @@ export class ChatData {
 				const rawId = item && typeof item === "object" ? String(item.id ?? "") : "";
 				const existing = currentChannels.find(channel => channel.id === rawId);
 				const settings = channelSettings(item && typeof item === "object" ? item : {}, existing || null);
-				nextChannels.push({ id: existing ? existing.id : crypto.randomUUID(), name: channelName, type: settings.type, postMode: settings.postMode, media: settings.media });
+				nextChannels.push({ id: existing ? existing.id : crypto.randomUUID(), name: channelName, type: settings.type, postMode: settings.postMode, media: settings.media, createdBy: existing ? existing.createdBy : user.id });
 			}
 			if (!nextChannels.length) return errorResponse(400, "A server needs at least one channel.");
-			const limit = tierInfo(tier).maxChannels;
-			if (nextChannels.length > limit) return errorResponse(400, `This server tier allows at most ${limit} channels.`);
+			if (nextChannels.length > MAX_SERVER_CHANNELS) return errorResponse(400, `This server allows at most ${MAX_SERVER_CHANNELS} channels.`);
 			server.name = name;
 			server.description = description;
 			server.welcome = welcome;
 			server.color = color;
-			server.tier = tier;
 			server.channels = nextChannels;
 			await storage.put(`server:${server.id}`, server);
+			this.broadcastListsChanged();
 			return jsonResponse({ server: await this.serverView(server) });
 		}
 
@@ -1879,6 +1962,7 @@ export class ChatData {
 			server.tiers = tiers;
 			server.tierAssignments = assignments;
 			await storage.put(`server:${server.id}`, server);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, server: await this.serverView(server) });
 		}
 
@@ -1897,6 +1981,7 @@ export class ChatData {
 			else if (body.moderator !== true && index >= 0) moderators.splice(index, 1);
 			server.moderators = moderators;
 			await storage.put(`server:${server.id}`, server);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, server: await this.serverView(server) });
 		}
 
@@ -1908,11 +1993,13 @@ export class ChatData {
 			const image = typeof body.image === "string" ? body.image : "";
 			if (!image) {
 				await storage.delete("servericon:" + serverId);
+				this.broadcastListsChanged();
 				return jsonResponse({ ok: true, icon: "" });
 			}
 			const parsed = parseImageData(image, MAX_SERVER_ICON_DATA);
 			if (parsed.error) return errorResponse(400, parsed.error);
 			await storage.put("servericon:" + serverId, parsed.record);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, icon: serverIconUrl(serverId, parsed.record) });
 		}
 
@@ -1940,6 +2027,7 @@ export class ChatData {
 				invitedBy: user.username,
 				createdAt: Date.now()
 			});
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, message: `Invite sent to ${target.username}.` });
 		}
 
@@ -1950,11 +2038,13 @@ export class ChatData {
 			if (!invite) return errorResponse(404, "That invite is no longer available.");
 			if (path === "/invites/decline") {
 				await storage.delete(inviteKey);
+				this.broadcastListsChanged();
 				return jsonResponse({ ok: true });
 			}
 			const server = await storage.get(`server:${serverId}`);
 			if (!server) {
 				await storage.delete(inviteKey);
+				this.broadcastListsChanged();
 				return errorResponse(404, "That server no longer exists.");
 			}
 			if (!(await this.isMember(user.id, serverId))) {
@@ -1967,6 +2057,7 @@ export class ChatData {
 				await storage.put(`userv:${user.id}:${serverId}`, { serverId });
 			}
 			await storage.delete(inviteKey);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, server: { id: server.id, name: server.name } });
 		}
 
@@ -1990,6 +2081,7 @@ export class ChatData {
 				partnerId: user.id,
 				username: user.username
 			});
+			this.broadcastListsChanged();
 			return jsonResponse({
 				ok: true,
 				room: dmRoom(user.id, target.id),
@@ -2002,6 +2094,7 @@ export class ChatData {
 			if (!partnerId) return errorResponse(400, "Pick a DM to remove.");
 			if (partnerId === user.id) return errorResponse(400, "You cannot remove yourself.");
 			await storage.delete(`userdm:${user.id}:${partnerId}`);
+			this.broadcastListsChanged();
 			return jsonResponse({ ok: true, partnerId });
 		}
 
@@ -2071,6 +2164,12 @@ async function handleApi(request, env, url) {
 	const path = url.pathname.slice(4);
 	if (!path || path === "/ticket/redeem") {
 		return jsonResponse({ error: "Not found." }, 404);
+	}
+	if (request.method === "GET" && path === "/gifs/config") {
+		const key = typeof env.KLIPY_API_KEY === "string" ? env.KLIPY_API_KEY.trim() : "";
+		const response = jsonResponse(key ? { enabled: true, key } : { enabled: false });
+		for (const [name, value] of Object.entries(cors)) response.headers.set(name, value);
+		return response;
 	}
 	const stub = env.CHAT_DATA.get(env.CHAT_DATA.idFromName(DATA_NAME));
 	let response;
@@ -2200,6 +2299,17 @@ async function handleSocket(request, env, url) {
 	return stub.fetch(new Request(forward.toString(), request));
 }
 
+async function handleListsSocket(request, env) {
+	if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+		return new Response("Expected a WebSocket upgrade.", { status: 426 });
+	}
+	if (!originAllowed(request.headers.get("Origin") || "")) {
+		return new Response("Origin not allowed.", { status: 403 });
+	}
+	const stub = env.CHAT_DATA.get(env.CHAT_DATA.idFromName(DATA_NAME));
+	return stub.fetch(new Request("https://chat-data/lists-ws", request));
+}
+
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
@@ -2211,6 +2321,9 @@ export default {
 		}
 		if (url.pathname === "/ws") {
 			return handleSocket(request, env, url);
+		}
+		if (url.pathname === "/ws-lists") {
+			return handleListsSocket(request, env);
 		}
 		if (url.pathname === "/") {
 			return jsonResponse({ ok: true, worker: "chat", websocket: "/ws", api: "/api/" });
