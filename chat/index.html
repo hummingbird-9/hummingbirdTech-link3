@@ -5,7 +5,7 @@
 	<meta name="viewport" content="width=device-width,initial-scale=1">
 	<base href="../">
 	<title>Chat — humming[bird]Tech</title>
-	<link rel="stylesheet" href="style.css?v=20261229-blendy-glass-v1">
+	<link rel="stylesheet" href="style.css?v=20261231-perf-v1">
 	<link rel="stylesheet" href="backgrounds/gradient/gradient-backgrounds.css?v=20261210-background-folders-v1">
 	<link rel="stylesheet" href="backgrounds/flat/flat-backgrounds.css?v=20261210-background-folders-v1">
 	<link rel="stylesheet" href="backgrounds/image/image-backgrounds.css?v=20261210-background-folders-v1">
@@ -1217,6 +1217,9 @@
 			font-weight:450;
 			line-height:1.4;
 		}
+		.chat-panel-hint.is-error {
+			color:color-mix(in srgb, #ff6b5e 55%, var(--page-text));
+		}
 		.chat-form-row {
 			display:flex;
 			flex-wrap:wrap;
@@ -1377,6 +1380,28 @@
 		}
 		.chat-channel-hash { color:var(--page-muted); font-weight:750; }
 		.chat-channel-edit-row .chat-inline-input { flex:1 1 150px; width:auto; }
+		.chat-channel-delete-btn {
+			flex:0 0 auto;
+			padding:5px 6px;
+			border:0 !important;
+			border-radius:4px;
+			background:transparent !important;
+			color:#ff8b80 !important;
+			font:inherit;
+			font-size:.74rem;
+			font-weight:700;
+			line-height:1.2;
+			box-shadow:none !important;
+			backdrop-filter:none !important;
+			-webkit-backdrop-filter:none !important;
+			transform:none !important;
+			cursor:pointer;
+		}
+		.chat-channel-delete-btn:hover {
+			background:color-mix(in srgb, #ef6b6b 18%, transparent) !important;
+			color:#ffb0a6 !important;
+			transform:none !important;
+		}
 		.chat-server-group {
 			display:flex;
 			flex-direction:column;
@@ -1776,6 +1801,85 @@
 		}
 		.chat-primary-btn.is-danger { background:#df5a50 !important; color:#fff !important; }
 		.chat-primary-btn:disabled { opacity:.6; cursor:wait; }
+		.chat-notify-prompt {
+			position:fixed;
+			z-index:11500;
+			right:20px;
+			bottom:20px;
+			width:min(360px, calc(100vw - 40px));
+			padding:16px 16px 14px;
+			border:1px solid var(--panel-border);
+			border-radius:8px;
+			background:var(--panel);
+			box-shadow:0 16px 44px rgba(0,0,0,.32);
+			color:var(--page-text);
+			text-align:left;
+			backdrop-filter:saturate(150%) blur(var(--glass-blur));
+			-webkit-backdrop-filter:saturate(150%) blur(var(--glass-blur));
+			animation:chatNotifyPromptIn .22s ease-out;
+		}
+		@keyframes chatNotifyPromptIn {
+			from { opacity:0; transform:translateY(10px); }
+			to { opacity:1; transform:translateY(0); }
+		}
+		body.reduced-motion .chat-notify-prompt { animation:none; }
+		.chat-notify-prompt-title {
+			margin:0 30px 6px 0;
+			color:var(--page-text) !important;
+			font-size:1rem;
+			line-height:1.25;
+		}
+		.chat-notify-prompt-text {
+			margin:0;
+			color:var(--page-muted) !important;
+			font-size:.8rem;
+			line-height:1.45;
+			text-shadow:none !important;
+		}
+		.chat-notify-prompt-actions {
+			display:flex;
+			flex-wrap:wrap;
+			justify-content:flex-end;
+			gap:8px;
+			margin-top:12px;
+		}
+		.chat-notify-prompt-actions .chat-mini-btn,
+		.chat-notify-prompt-actions .chat-primary-btn { min-height:34px; padding:7px 12px; font-size:.78rem; font-weight:700; }
+		.chat-notify-prompt-close {
+			position:absolute !important;
+			top:9px !important;
+			right:9px !important;
+			left:auto !important;
+			z-index:2;
+			display:inline-flex !important;
+			align-items:center !important;
+			justify-content:center !important;
+			width:28px !important;
+			height:28px !important;
+			padding:0 !important;
+			border:1px solid var(--panel-border) !important;
+			border-radius:4px !important;
+			background:color-mix(in srgb, var(--page-text) 6%, transparent) !important;
+			color:var(--page-text) !important;
+			box-shadow:none !important;
+			backdrop-filter:none !important;
+			-webkit-backdrop-filter:none !important;
+			transform:none !important;
+			filter:none !important;
+			cursor:pointer;
+		}
+		body.chat-page #chatNotifyPrompt button { border-radius:5px !important; }
+		body.chat-page #chatNotifyPrompt .chat-notify-prompt-close { border-radius:4px !important; }
+		@media(max-width:760px) {
+			.chat-notify-prompt {
+				right:8px;
+				bottom:8px;
+				left:8px;
+				width:auto;
+				max-width:none;
+				padding:14px;
+			}
+		}
 		.chat-attach-preview { padding:10px 14px 0; }
 		.chat-attach-card { display:flex; align-items:center; gap:10px; max-width:460px; padding:6px 8px; border:1px solid var(--panel-border); border-radius:5px; background:color-mix(in srgb, var(--page-text) 6%, transparent); }
 		.chat-attach-thumb { display:block; flex:0 0 auto; width:48px !important; height:48px !important; max-width:none !important; margin:0 !important; border:1px solid var(--panel-border); border-radius:6px; object-fit:cover; }
@@ -2788,7 +2892,7 @@
 		}
 		.chat-voice-hint { margin:0; color:var(--page-muted); font-size:.72rem; line-height:1.45; }
 	</style>
-	<link rel="stylesheet" href="navigation.css?v=20261229-blendy-tabs-v1">
+	<link rel="stylesheet" href="navigation.css?v=20261231-perf-v1">
 </head>
 <body class="gallery-body chat-page">
 	<main class="chat-page-main">
@@ -2920,8 +3024,17 @@
 			<div id="chatModalBody"></div>
 		</div>
 	</div>
-	<script src="global-utils.js?v=20261230-chat-settings-v1"></script>
+	<div class="chat-notify-prompt" id="chatNotifyPrompt" role="dialog" aria-labelledby="chatNotifyPromptTitle" aria-describedby="chatNotifyPromptText" hidden>
+		<button class="chat-notify-prompt-close" id="chatNotifyPromptClose" type="button" aria-label="Close"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6 6l12 12M18 6 6 18"/></svg></button>
+		<h2 class="chat-notify-prompt-title" id="chatNotifyPromptTitle">Enable notifications?</h2>
+		<p class="chat-notify-prompt-text" id="chatNotifyPromptText">Get a browser notification when new messages arrive in HummingChat while you are in another tab or outside the browser.</p>
+		<div class="chat-notify-prompt-actions">
+			<button class="chat-mini-btn" id="chatNotifyPromptLater" type="button">Not now</button>
+			<button class="chat-primary-btn" id="chatNotifyPromptEnable" type="button">Enable notifications</button>
+		</div>
+	</div>
+	<script src="global-utils.js?v=20261231-perf-v2"></script>
 	<script src="chat/emojis.js?v=20261230-local-svg-v1"></script>
-	<script src="chat/chat.js?v=20261230-tiers-v2"></script>
+	<script src="chat/chat.js?v=20261231-chat-delete-server-v1"></script>
 </body>
 </html>

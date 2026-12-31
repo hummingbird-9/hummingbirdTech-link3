@@ -53,6 +53,11 @@
 	const TWEMOJI_SCRIPT = 'chat/twemoji.min.js?v=twemoji-14.0.2';
 	const RECENT_EMOJIS_KEY = 'humming-chat-recent-emojis';
 	const VOICE_VISUAL_KEY = 'humming-chat-voice-visual';
+	const NOTIFY_PROMPT_KEY = 'humming-chat-notify-prompted';
+	const GUEST_ID_KEY = 'humming-chat-guest-id';
+	const PUSH_PUBLIC_KEY = 'BAkbT3ytTavET7fo9hYX_D6tyGM4nCrbzq-WPZ1ESiZ8iFgKkUhXwsB0KzVuTAv3BQ4nHEYW7THd_j90h4qu2Jo';
+	const PUSH_SW_URL = 'chat/notify-sw.js?v=20261231-push-v2';
+	const NOTIFY_SW_SCOPE = 'chat/';
 	const VOICE_WAVE_BARS = 16;
 	const VOICE_SPECTRO_BANDS = 24;
 	const FALLBACK_EMOJI_CATEGORIES = Object.freeze([
@@ -358,6 +363,242 @@
 		}
 	}
 
+	function notificationsSupported() {
+		return typeof window !== 'undefined' && 'Notification' in window;
+	}
+
+	function notificationPermission() {
+		if (!notificationsSupported()) return 'unsupported';
+		const permission = window.Notification.permission;
+		return permission === 'granted' || permission === 'denied' ? permission : 'default';
+	}
+
+	function readChatNotificationsEnabled() {
+		return readJson(SETTINGS_KEY).chatNotifications === true;
+	}
+
+	function saveChatNotificationsEnabled(enabled) {
+		const saved = readJson(SETTINGS_KEY);
+		saved.chatNotifications = Boolean(enabled);
+		try {
+			localStorage.setItem(SETTINGS_KEY, JSON.stringify(saved));
+		} catch (_) {}
+	}
+
+	function chatNotificationsActive() {
+		return readChatNotificationsEnabled() && notificationPermission() === 'granted';
+	}
+
+	function notificationPromptSeen() {
+		try {
+			return localStorage.getItem(NOTIFY_PROMPT_KEY) === '1';
+		} catch (_) {
+			return false;
+		}
+	}
+
+	function markNotificationPromptSeen() {
+		try {
+			localStorage.setItem(NOTIFY_PROMPT_KEY, '1');
+		} catch (_) {}
+	}
+
+	function pushSupported() {
+		return notificationsSupported() && 'serviceWorker' in navigator && 'PushManager' in window;
+	}
+
+	function randomUuid() {
+		if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+		const bytes = crypto.getRandomValues(new Uint8Array(16));
+		bytes[6] = (bytes[6] & 0x0f) | 0x40;
+		bytes[8] = (bytes[8] & 0x3f) | 0x80;
+		const hex = [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+		return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+	}
+
+	function readGuestId() {
+		if (guestIdCache) return guestIdCache;
+		try {
+			let id = localStorage.getItem(GUEST_ID_KEY) || '';
+			if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+				id = randomUuid();
+				localStorage.setItem(GUEST_ID_KEY, id);
+			}
+			guestIdCache = id;
+			return id;
+		} catch (_) {
+			guestIdCache = randomUuid();
+			return guestIdCache;
+		}
+	}
+
+	function urlBase64ToBytes(value) {
+		const text = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+		const padded = text + '='.repeat((4 - text.length % 4) % 4);
+		const binary = atob(padded);
+		const bytes = new Uint8Array(binary.length);
+		for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+		return bytes;
+	}
+
+	function registerNotifyWorker() {
+		if (!pushSupported()) return Promise.resolve(null);
+		if (notifySwPromise) return notifySwPromise;
+		notifySwPromise = navigator.serviceWorker.register(PUSH_SW_URL, { scope: NOTIFY_SW_SCOPE }).catch(() => {
+			notifySwPromise = null;
+			return null;
+		});
+		return notifySwPromise;
+	}
+
+	function pushIdentity() {
+		return me ? 'u:' + me.id : 'g:' + readGuestId();
+	}
+
+	async function syncPushSubscription(force = false) {
+		if (!pushSupported() || !chatNotificationsActive()) {
+			pushActive = false;
+			return false;
+		}
+		const identity = pushIdentity();
+		if (!force && pushActive && pushSyncKey === identity) return true;
+		const now = Date.now();
+		if (!force && pushLastAttempt && now - pushLastAttempt < 30000) return false;
+		if (pushSyncPromise) return pushSyncPromise;
+		pushLastAttempt = now;
+		pushSyncPromise = (async () => {
+			try {
+				const reg = await registerNotifyWorker();
+				if (!reg) return false;
+				await Promise.race([
+					navigator.serviceWorker.ready.catch(() => null),
+					new Promise(resolve => window.setTimeout(resolve, 5000))
+				]);
+				let subscription = await reg.pushManager.getSubscription();
+				if (!subscription) {
+					subscription = await reg.pushManager.subscribe({
+						userVisibleOnly: true,
+						applicationServerKey: urlBase64ToBytes(PUSH_PUBLIC_KEY)
+					});
+				}
+				await api('/push/subscribe', {
+					method: 'POST',
+					body: { subscription: subscription.toJSON(), guestId: readGuestId() }
+				});
+				pushActive = true;
+				pushSyncKey = identity;
+				return true;
+			} catch (_) {
+				pushActive = false;
+				return false;
+			} finally {
+				pushSyncPromise = null;
+			}
+		})();
+		return pushSyncPromise;
+	}
+
+	function refreshPushRegistration() {
+		if (!pushSupported() || !chatNotificationsActive()) {
+			pushActive = false;
+			return;
+		}
+		if (!pushActive || pushSyncKey !== pushIdentity()) void syncPushSubscription();
+	}
+
+	async function disablePushSubscription() {
+		pushActive = false;
+		pushSyncKey = '';
+		if (!pushSupported()) return;
+		try {
+			const reg = await navigator.serviceWorker.getRegistration();
+			const subscription = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+			if (!subscription) return;
+			const endpoint = subscription.endpoint;
+			try {
+				await api('/push/unsubscribe', { method: 'POST', body: { endpoint, guestId: readGuestId() } });
+			} catch (_) {}
+			await subscription.unsubscribe();
+		} catch (_) {}
+	}
+
+	function requestNotificationPermission() {
+		if (!notificationsSupported()) return Promise.resolve('unsupported');
+		return new Promise(resolve => {
+			let settled = false;
+			const finish = value => {
+				if (settled) return;
+				settled = true;
+				const current = notificationPermission();
+				resolve(value === 'granted' || value === 'denied' || value === 'default' ? value : current);
+			};
+			try {
+				const result = window.Notification.requestPermission(finish);
+				if (result && typeof result.then === 'function') {
+					result.then(finish, () => finish(notificationPermission()));
+				}
+			} catch (_) {
+				finish(notificationPermission());
+			}
+		});
+	}
+
+	async function enableChatNotifications() {
+		if (!notificationsSupported()) {
+			showNote('This browser does not support notifications.', true);
+			return false;
+		}
+		let permission = notificationPermission();
+		if (permission === 'default') permission = await requestNotificationPermission();
+		if (permission !== 'granted') {
+			saveChatNotificationsEnabled(false);
+			showNote(permission === 'denied'
+				? 'Notifications are blocked. Allow them for this site in your browser settings.'
+				: 'Notifications were not enabled.', true);
+			return false;
+		}
+		saveChatNotificationsEnabled(true);
+		markNotificationPromptSeen();
+		const pushReady = await syncPushSubscription(true);
+		if (!pushReady) showNote('Notifications could not connect to the push service. Reload the page and try again.', true);
+		return true;
+	}
+
+	function showChatNotification(message) {
+		if (!chatNotificationsActive() || pushActive) return;
+		if (!document.hidden && document.hasFocus()) return;
+		if (isOwn(message)) return;
+		const info = currentChannelInfo();
+		let label = '';
+		if (info.kind === 'public' || info.kind === 'server') label = '#' + info.name;
+		const sender = message.name || 'Someone';
+		const title = label ? sender + ' in ' + label : sender;
+		let body = String(message.text || '').replace(/\s+/g, ' ').trim();
+		if (message.explicit === true && !showExplicitWords) body = 'Hidden message';
+		if (!body && message.gif) body = 'Sent a GIF';
+		if (!body && message.image) body = 'Sent an image';
+		if (!body) body = 'New message';
+		if (body.length > 160) body = body.slice(0, 157) + '…';
+		let notification;
+		try {
+			notification = new window.Notification(title, {
+				body,
+				tag: 'hummingchat-' + currentRoom.key,
+				icon: new URL('hummingchat-icn.jpg', location.href).href
+			});
+		} catch (_) {
+			return;
+		}
+		notification.onclick = () => {
+			try {
+				window.focus();
+			} catch (_) {}
+			try {
+				notification.close();
+			} catch (_) {}
+		};
+	}
+
 	function normalizeColor(value) {
 		const color = String(value ?? '').trim();
 		return /^#[0-9a-fA-F]{6}$/.test(color) ? color.toLowerCase() : '';
@@ -441,6 +682,10 @@
 	const modalTitle = document.getElementById('chatModalTitle');
 	const modalText = document.getElementById('chatModalText');
 	const modalBody = document.getElementById('chatModalBody');
+	const notifyPrompt = document.getElementById('chatNotifyPrompt');
+	const notifyPromptClose = document.getElementById('chatNotifyPromptClose');
+	const notifyPromptLater = document.getElementById('chatNotifyPromptLater');
+	const notifyPromptEnable = document.getElementById('chatNotifyPromptEnable');
 
 	if (!shell || !sidebar || !accountEl || !authEl || !publicLink || !dmHomeBtn || !dmHomeDivider || !publicSection || !publicChannelsEl || !channelSectionTitle || !publicAddBtn ||
 		!guestHint || !dmSection || !dmList || !dmSearchWrap || !dmSearchInput || !serverSection || !serverList || !inviteSection || !inviteList ||
@@ -448,7 +693,8 @@
 		!channelSettingsBtn || !serverSettingsBtn || !panelView || !panelTitle || !panelSubtitle || !panelBody ||
 		!panelBack || !messageList || !emptyEl || !form || !messageInput || !sendBtn || !emojiBtn || !gifBtn || !attachBtn || !attachInput || !attachPreview ||
 		!replyBanner || !replyName || !replyText || !replyCancel || !composerLock || !statusEl || !noteEl ||
-		!modal || !modalClose || !modalTitle || !modalText || !modalBody) return;
+		!modal || !modalClose || !modalTitle || !modalText || !modalBody ||
+		!notifyPrompt || !notifyPromptClose || !notifyPromptLater || !notifyPromptEnable) return;
 	const composerArea = form.closest('.chat-composer-area');
 	if (!composerArea) return;
 
@@ -479,6 +725,14 @@
 	let modalReturnFocus = null;
 	let modalCleanup = null;
 	let panelRenderer = null;
+	let notifyPanelSync = null;
+	let notifyPromptRetries = 0;
+	let pushActive = false;
+	let pushSyncKey = '';
+	let pushSyncPromise = null;
+	let pushLastAttempt = 0;
+	let notifySwPromise = null;
+	let guestIdCache = '';
 	let flashTimer = 0;
 	const ownIds = new Set();
 	const pending = new Map();
@@ -2265,6 +2519,12 @@
 			handleVoiceMessage(data);
 			return;
 		}
+		if (data.type === 'room_deleted') {
+			showNote('This server was deleted.', true);
+			if (currentRoom.kind === 'server') switchRoom(publicHomeRoom());
+			refreshState({ silent: true });
+			return;
+		}
 		if (isVoiceRoom()) {
 			if (data.type === 'error' && typeof data.error === 'string') showNote(data.error, true);
 			return;
@@ -2276,6 +2536,7 @@
 			const wasPending = pending.delete(data.message.id);
 			addMessage(data.message);
 			if (wasPending) showNote(DEFAULT_NOTE);
+			else if (!isOwn(data.message)) showChatNotification(data.message);
 		} else if (data.type === 'message_update' && isMessage(data.message)) {
 			const index = messages.findIndex(item => item.id === data.message.id);
 			if (index >= 0) {
@@ -2390,6 +2651,38 @@
 			title: 'Direct Messages',
 			subtitle: 'Pick a chat or search for a username'
 		};
+	}
+
+	function roomForKey(roomKey) {
+		const key = typeof roomKey === 'string' ? roomKey : '';
+		if (!key) return null;
+		if (key === 'dms') return dmHomeRoom();
+		if (key.startsWith('dm:')) {
+			const dm = chatState.dms.find(item => item.room === key);
+			return dm ? dmRoomFor(dm) : null;
+		}
+		if (key.startsWith('server:public:')) {
+			const channelId = key.slice('server:public:'.length);
+			return channelId && findPublicChannel(channelId) ? makePublicRoom(channelId) : null;
+		}
+		if (key.startsWith('server:')) {
+			const rest = key.slice('server:'.length);
+			const split = rest.indexOf(':');
+			if (split <= 0) return null;
+			const server = findServer(rest.slice(0, split));
+			if (!server) return null;
+			const channel = serverChannelsOf(server).find(item => item.id === rest.slice(split + 1));
+			return channel ? serverRoom(server, channel) : null;
+		}
+		return null;
+	}
+
+	function openRoomKey(roomKey) {
+		const room = roomForKey(roomKey);
+		if (!room) return false;
+		if (room.key === currentRoom.key && panelView.hidden) return true;
+		switchRoom(room);
+		return true;
 	}
 
 	function isDmMode() {
@@ -2801,12 +3094,25 @@
 			switchRoom(publicHomeRoom());
 			return;
 		}
+		if (currentRoom.kind === 'server') {
+			const liveServer = findServer(currentRoom.serverId);
+			if (!liveServer) {
+				switchRoom(publicHomeRoom());
+				return;
+			}
+			const liveChannel = serverChannelsOf(liveServer).find(channel => channel.id === currentRoom.channelId);
+			if (!liveChannel) {
+				switchRoom(serverRoom(liveServer, serverChannelsOf(liveServer)[0]));
+				return;
+			}
+		}
 		if (currentRoom.kind === 'public') currentRoom = makePublicRoom(currentRoom.channelId);
 		renderSidebar();
 		if (currentRoom.kind === 'dms') renderDmHome();
 		const nextAccess = currentRoom.kind === 'server' ? serverAccessKey(findServer(currentRoom.serverId)) : '';
 		if (wasAccess !== nextAccess && loaded) reconnectSocket();
 		updateSendState();
+		refreshPushRegistration();
 	}
 
 	function clearSession() {
@@ -2823,6 +3129,8 @@
 		} catch (_) {}
 		renderSidebar();
 		updateSendState();
+		pushSyncKey = '';
+		refreshPushRegistration();
 	}
 
 	async function refreshState(options = {}) {
@@ -2978,6 +3286,7 @@
 		panelView.hidden = true;
 		roomView.hidden = false;
 		panelRenderer = null;
+		notifyPanelSync = null;
 		panelBody.replaceChildren();
 		panelTitle.textContent = '';
 		panelSubtitle.textContent = '';
@@ -2990,6 +3299,62 @@
 		panelBody.replaceChildren();
 		panelRenderer(panelBody);
 		panelBody.scrollTop = scroll;
+	}
+
+	function buildNotificationsSection(body) {
+		const section = addPanelSection(body, 'Notifications', 'Get a browser notification for new messages in this chat when you are in another tab or outside the browser.');
+		const label = el('label', 'chat-check-field');
+		const input = el('input');
+		input.type = 'checkbox';
+		label.append(input, el('span', '', 'Enable notifications'));
+		const status = el('p', 'chat-panel-hint', '');
+		const sync = () => {
+			const supported = notificationsSupported();
+			const permission = notificationPermission();
+			input.disabled = !supported;
+			input.checked = chatNotificationsActive();
+			status.classList.toggle('is-error', !supported || permission === 'denied');
+			if (!supported) status.textContent = 'This browser does not support notifications.';
+			else if (permission === 'denied') status.textContent = 'Notifications are blocked. Allow them for this site in your browser settings.';
+			else if (input.checked) status.textContent = 'Notifications are on.';
+			else status.textContent = 'Notifications are off.';
+		};
+		input.addEventListener('change', async () => {
+			if (!input.checked) {
+				saveChatNotificationsEnabled(false);
+				pushActive = false;
+				void disablePushSubscription();
+				sync();
+				return;
+			}
+			input.disabled = true;
+			const enabled = await enableChatNotifications();
+			input.disabled = !notificationsSupported();
+			sync();
+			if (enabled) showNote('Notifications are on.');
+		});
+		section.append(label, status);
+		notifyPanelSync = sync;
+		sync();
+		return section;
+	}
+
+	function hideNotifyPrompt() {
+		notifyPrompt.hidden = true;
+	}
+
+	function maybePromptNotifications() {
+		if (!notificationsSupported() || notificationPromptSeen()) return;
+		if (readChatNotificationsEnabled() || notificationPermission() !== 'default') return;
+		if (!modal.hidden) {
+			if (notifyPromptRetries < 10) {
+				notifyPromptRetries += 1;
+				window.setTimeout(maybePromptNotifications, 1500);
+			}
+			return;
+		}
+		markNotificationPromptSeen();
+		notifyPrompt.hidden = false;
 	}
 
 	function buildColorControls(parent, draft, onPreview, onSave = () => {}) {
@@ -3094,6 +3459,7 @@
 				saveGuestStyle();
 				renderAccount();
 			});
+			buildNotificationsSection(body);
 			const actions = el('div', 'chat-panel-actions');
 			const doneBtn = el('button', 'chat-panel-submit', 'Done');
 			doneBtn.type = 'button';
@@ -3114,7 +3480,7 @@
 			body.append(actions);
 			addPanelSection(body, 'Profile picture and status', 'Create an account to set a profile picture, status, and synced name style.');
 		};
-		openPanel('Settings', 'Guest name and chat look', render);
+		openPanel('Settings', 'Guest name, notifications, and chat look', render);
 	}
 
 	function openProfileSettings() {
@@ -3243,6 +3609,8 @@
 			saveRow.append(saveBtn);
 			styleSection.append(saveRow);
 
+			buildNotificationsSection(body);
+
 			const accountSection = addPanelSection(body, 'Account', 'Usernames are unique and cannot be changed.');
 			accountSection.append(el('p', 'chat-panel-section-text', 'Signed in as ' + me.username));
 			const logoutBtn = el('button', 'chat-mini-btn', 'Log out');
@@ -3253,7 +3621,7 @@
 			});
 			accountSection.append(logoutBtn);
 		};
-		openPanel('Settings', 'Profile, picture, and chat look', render);
+		openPanel('Settings', 'Profile, picture, notifications, and chat look', render);
 	}
 
 	async function removeDm(dm) {
@@ -3607,7 +3975,28 @@
 						mediaLabel.append(mediaInput, el('span', '', 'Images'));
 						row.append(modeSelect, mediaLabel);
 					}
-					if (channels.length > 1) {
+					if (channel.id) {
+						if (channels.length > 1) {
+							const deleteBtn = el('button', 'chat-channel-delete-btn', 'Delete channel');
+							deleteBtn.type = 'button';
+							deleteBtn.addEventListener('click', () => {
+								const liveServer = findServer(server.id) || server;
+								const liveChannel = serverChannelsOf(liveServer).find(item => item.id === channel.id);
+								if (!liveChannel) {
+									const idx = channels.findIndex(item => item.id === channel.id);
+									if (idx >= 0) channels.splice(idx, 1);
+									paintChannels();
+									return;
+								}
+								openServerChannelDeleteConfirm(liveServer, liveChannel, () => {
+									const idx = channels.findIndex(item => item.id === channel.id);
+									if (idx >= 0) channels.splice(idx, 1);
+									if (!panelView.hidden) refreshPanel();
+								});
+							});
+							row.append(deleteBtn);
+						}
+					} else if (channels.length > 1) {
 						const removeBtn = el('button', 'chat-mini-btn', 'Remove');
 						removeBtn.type = 'button';
 						removeBtn.addEventListener('click', () => {
@@ -3850,6 +4239,12 @@
 			cancel.type = 'button';
 			cancel.addEventListener('click', closePanel);
 			const actions = el('div', 'chat-panel-actions');
+			if (editing && serverIsOwner(findServer(server.id) || server)) {
+				const deleteServerBtn = el('button', 'chat-channel-delete-btn', 'Delete server');
+				deleteServerBtn.type = 'button';
+				deleteServerBtn.addEventListener('click', () => openServerDeleteModal(findServer(server.id) || server));
+				actions.append(deleteServerBtn);
+			}
 			actions.append(submit, cancel);
 			formEl.append(actions);
 			body.append(formEl);
@@ -4436,44 +4831,80 @@
 		});
 	}
 
-	function openChannelDeleteConfirm(channel) {
-		if (!channel || !publicChannelCanDelete(channel)) return;
-		if (channel.id === RESTRICTED_CHANNEL_ID) {
-			showNote('The ' + RESTRICTED_CHANNEL_ID + ' channel cannot be deleted.', true);
-			return;
-		}
-		openModal('Delete channel', '', body => {
+	function openChannelDeleteModal(options) {
+		const channelName = options.channelName;
+		openModal('Delete channel', '', modalBody => {
 			const wrap = el('div', 'chat-modal-stack');
-			wrap.append(el('p', 'chat-modal-text', 'Delete #' + channel.name + '? Its messages will be removed for everyone. This cannot be undone.'));
+			wrap.append(el('p', 'chat-modal-text', 'Delete #' + channelName + '? This will permanently delete the channel and all its messages. This action cannot be undone.'));
+			const field = el('label', 'chat-modal-field');
+			field.append(el('span', '', 'Type ' + channelName + ' to confirm'));
+			const input = el('input');
+			input.type = 'text';
+			input.autocomplete = 'off';
+			input.spellcheck = false;
+			input.placeholder = channelName;
+			field.append(input);
+			const hint = el('p', 'chat-modal-hint', 'Channel names are case-sensitive.');
+			const errorEl = el('p', 'chat-auth-error');
+			errorEl.hidden = true;
+			errorEl.setAttribute('role', 'alert');
 			const actions = el('div', 'chat-modal-actions');
 			const cancel = el('button', 'chat-mini-btn', 'Cancel');
 			cancel.type = 'button';
 			cancel.addEventListener('click', closeModal);
 			const del = el('button', 'chat-primary-btn is-danger', 'Delete channel');
 			del.type = 'button';
+			const sync = () => {
+				del.disabled = input.disabled || input.value.trim() !== channelName;
+			};
+			input.addEventListener('input', sync);
+			sync();
 			del.addEventListener('click', async () => {
+				if (input.value.trim() !== channelName) return;
 				del.disabled = true;
 				cancel.disabled = true;
+				input.disabled = true;
+				errorEl.hidden = true;
 				const oldLabel = del.textContent;
 				del.textContent = 'Deleting…';
 				try {
-					const data = await api('/public/channels/delete', { method: 'POST', body: { id: channel.id } });
-					if (data && Array.isArray(data.channels)) applyPublicChannels(data.channels);
-					else await refreshPublicChannels();
+					const data = await api(options.endpoint, { method: 'POST', body: options.body });
 					closeModal();
-					if (currentRoom.kind === 'public' && currentRoom.channelId === channel.id) switchRoom(publicHomeRoom());
-					else syncPublicChannelView();
+					await options.onDeleted(data);
 					showNote('Channel deleted.');
 				} catch (error) {
 					del.disabled = false;
 					cancel.disabled = false;
+					input.disabled = false;
 					del.textContent = oldLabel;
-					showNote(error && error.message ? error.message : 'Could not delete the channel. Try again.', true);
+					errorEl.textContent = error && error.message ? error.message : 'Could not delete the channel. Try again.';
+					errorEl.hidden = false;
+					sync();
 				}
 			});
 			actions.append(cancel, del);
-			wrap.append(actions);
-			body.append(wrap);
+			wrap.append(field, hint, errorEl, actions);
+			modalBody.append(wrap);
+			window.setTimeout(() => input.focus(), 0);
+		});
+	}
+
+	function openChannelDeleteConfirm(channel) {
+		if (!channel || !publicChannelCanDelete(channel)) return;
+		if (channel.id === RESTRICTED_CHANNEL_ID) {
+			showNote('The ' + RESTRICTED_CHANNEL_ID + ' channel cannot be deleted.', true);
+			return;
+		}
+		openChannelDeleteModal({
+			channelName: channel.name,
+			endpoint: '/public/channels/delete',
+			body: { id: channel.id },
+			onDeleted: async data => {
+				if (data && Array.isArray(data.channels)) applyPublicChannels(data.channels);
+				else await refreshPublicChannels();
+				if (currentRoom.kind === 'public' && currentRoom.channelId === channel.id) switchRoom(publicHomeRoom());
+				else syncPublicChannelView();
+			}
 		});
 	}
 
@@ -4507,6 +4938,18 @@
 			cancel.addEventListener('click', closeModal);
 			const save = el('button', 'chat-primary-btn', editing ? 'Save changes' : 'Create channel');
 			save.type = 'submit';
+			if (editing && serverChannelCanDelete(server, channel) && serverChannelsOf(server).length > 1) {
+				const deleteBtn = el('button', 'chat-channel-delete-btn', 'Delete channel');
+				deleteBtn.type = 'button';
+				deleteBtn.addEventListener('click', () => {
+					const liveServer = findServer(server.id) || server;
+					const liveChannel = serverChannelsOf(liveServer).find(item => item.id === channel.id) || channel;
+					openServerChannelDeleteConfirm(liveServer, liveChannel, updated => {
+						if (!panelView.hidden) refreshPanel();
+					});
+				});
+				actions.append(deleteBtn);
+			}
 			actions.append(cancel, save);
 			formEl.append(nameField);
 			const perms = buildChannelPermissionFields(formEl, editing ? channel : null, { kind: 'server' });
@@ -4559,7 +5002,77 @@
 		});
 	}
 
-	function openServerChannelDeleteConfirm(server, channel) {
+	function openServerDeleteModal(server) {
+		if (!me || !server) return;
+		if (!serverIsOwner(server)) {
+			showNote('Only the server owner can delete this server.', true);
+			return;
+		}
+		openModal('Delete server', '', modalBody => {
+			const wrap = el('div', 'chat-modal-stack');
+			wrap.append(el('p', 'chat-modal-text', 'Delete ' + server.name + '? This will permanently delete the server, all channels, and all messages. This action cannot be undone.'));
+			const field = el('label', 'chat-modal-field');
+			field.append(el('span', '', 'Type ' + server.name + ' to confirm'));
+			const input = el('input');
+			input.type = 'text';
+			input.autocomplete = 'off';
+			input.spellcheck = false;
+			input.placeholder = server.name;
+			field.append(input);
+			const hint = el('p', 'chat-modal-hint', 'Server names are case-sensitive.');
+			const errorEl = el('p', 'chat-auth-error');
+			errorEl.hidden = true;
+			errorEl.setAttribute('role', 'alert');
+			const actions = el('div', 'chat-modal-actions');
+			const cancel = el('button', 'chat-mini-btn', 'Cancel');
+			cancel.type = 'button';
+			cancel.addEventListener('click', closeModal);
+			const del = el('button', 'chat-primary-btn is-danger', 'Delete server');
+			del.type = 'button';
+			const sync = () => {
+				del.disabled = input.disabled || input.value.trim() !== server.name;
+			};
+			input.addEventListener('input', sync);
+			sync();
+			del.addEventListener('click', async () => {
+				if (input.value.trim() !== server.name) return;
+				del.disabled = true;
+				cancel.disabled = true;
+				input.disabled = true;
+				errorEl.hidden = true;
+				const oldLabel = del.textContent;
+				del.textContent = 'Deleting…';
+				try {
+					await api('/servers/delete', { method: 'POST', body: { serverId: server.id, confirmName: input.value.trim() } });
+					closeModal();
+					chatState.servers = chatState.servers.filter(item => item.id !== server.id);
+					if (currentRoom.kind === 'server' && currentRoom.serverId === server.id) {
+						switchRoom(publicHomeRoom());
+					} else {
+						closePanel();
+						renderSidebar();
+						refreshRoomHeader();
+					}
+					await refreshState({ silent: true });
+					showNote('Server deleted.');
+				} catch (error) {
+					del.disabled = false;
+					cancel.disabled = false;
+					input.disabled = false;
+					del.textContent = oldLabel;
+					errorEl.textContent = error && error.message ? error.message : 'Could not delete the server. Try again.';
+					errorEl.hidden = false;
+					sync();
+				}
+			});
+			actions.append(cancel, del);
+			wrap.append(field, hint, errorEl, actions);
+			modalBody.append(wrap);
+			window.setTimeout(() => input.focus(), 0);
+		});
+	}
+
+	function openServerChannelDeleteConfirm(server, channel, afterDelete) {
 		if (!me || !server || !channel) return;
 		if (!serverChannelCanDelete(server, channel)) {
 			showNote('You do not have permission to delete this channel in this server.', true);
@@ -4569,47 +5082,23 @@
 			showNote('A server needs at least one channel.', true);
 			return;
 		}
-		openModal('Delete channel', '', body => {
-			const wrap = el('div', 'chat-modal-stack');
-			wrap.append(el('p', 'chat-modal-text', 'Delete #' + channel.name + '? Its messages will be removed for everyone. This cannot be undone.'));
-			const actions = el('div', 'chat-modal-actions');
-			const cancel = el('button', 'chat-mini-btn', 'Cancel');
-			cancel.type = 'button';
-			cancel.addEventListener('click', closeModal);
-			const del = el('button', 'chat-primary-btn is-danger', 'Delete channel');
-			del.type = 'button';
-			del.addEventListener('click', async () => {
-				del.disabled = true;
-				cancel.disabled = true;
-				const oldLabel = del.textContent;
-				del.textContent = 'Deleting…';
-				try {
-					const data = await api('/servers/channels/delete', {
-						method: 'POST',
-						body: { serverId: server.id, id: channel.id }
-					});
-					const updated = applyServerUpdate(data && data.server);
-					closeModal();
-					if (currentRoom.kind === 'server' && currentRoom.serverId === server.id && currentRoom.channelId === channel.id) {
-						const nextChannels = updated ? serverChannelsOf(updated) : [];
-						if (updated && nextChannels.length) switchRoom(serverRoom(updated, nextChannels[0]));
-						else switchRoom(publicHomeRoom());
-					} else {
-						renderSidebar();
-						refreshRoomHeader();
-						if (!panelView.hidden) refreshPanel();
-					}
-					showNote('Channel deleted.');
-				} catch (error) {
-					del.disabled = false;
-					cancel.disabled = false;
-					del.textContent = oldLabel;
-					showNote(error && error.message ? error.message : 'Could not delete the channel. Try again.', true);
+		openChannelDeleteModal({
+			channelName: channel.name,
+			endpoint: '/servers/channels/delete',
+			body: { serverId: server.id, id: channel.id },
+			onDeleted: data => {
+				const updated = applyServerUpdate(data && data.server);
+				if (currentRoom.kind === 'server' && currentRoom.serverId === server.id && currentRoom.channelId === channel.id) {
+					const nextChannels = updated ? serverChannelsOf(updated) : [];
+					if (updated && nextChannels.length) switchRoom(serverRoom(updated, nextChannels[0]));
+					else switchRoom(publicHomeRoom());
+				} else {
+					renderSidebar();
+					refreshRoomHeader();
 				}
-			});
-			actions.append(cancel, del);
-			wrap.append(actions);
-			body.append(wrap);
+				if (typeof afterDelete === 'function') afterDelete(updated);
+				else if (!panelView.hidden) refreshPanel();
+			}
 		});
 	}
 
@@ -5651,6 +6140,17 @@
 	modal.addEventListener('click', event => {
 		if (event.target === modal) closeModal();
 	});
+	notifyPromptClose.addEventListener('click', hideNotifyPrompt);
+	notifyPromptLater.addEventListener('click', hideNotifyPrompt);
+	notifyPromptEnable.addEventListener('click', async () => {
+		notifyPromptEnable.disabled = true;
+		notifyPromptEnable.textContent = 'Enabling…';
+		const enabled = await enableChatNotifications();
+		notifyPromptEnable.disabled = false;
+		notifyPromptEnable.textContent = 'Enable notifications';
+		hideNotifyPrompt();
+		if (!enabled) showNote('Notifications are not enabled. You can turn them on in Settings.', true);
+	});
 	document.addEventListener('keydown', event => {
 		if (event.key !== 'Escape') return;
 		if (suggestPop) closeEmojiSuggest();
@@ -5659,6 +6159,7 @@
 		else if (!modal.hidden) closeModal();
 		else if (!panelView.hidden) closePanel();
 		else if (authMode) closeAuth();
+		else if (!notifyPrompt.hidden) hideNotifyPrompt();
 	});
 
 	async function boot() {
@@ -5680,8 +6181,30 @@
 		await refreshPublicChannels();
 		renderSidebar();
 		updateSendState();
-		switchRoom(publicHomeRoom());
+		const initialRoomKey = new URLSearchParams(location.search).get('room') || '';
+		const initialRoom = initialRoomKey ? roomForKey(initialRoomKey) : null;
+		switchRoom(initialRoom || publicHomeRoom());
+		if (initialRoomKey) {
+			try {
+				const url = new URL(location.href);
+				url.searchParams.delete('room');
+				history.replaceState(null, '', url.pathname + url.search + url.hash);
+			} catch (_) {}
+		}
+		refreshPushRegistration();
+		if ('serviceWorker' in navigator) {
+			navigator.serviceWorker.addEventListener('message', event => {
+				const data = event.data || {};
+				if (data.type === 'humming-notify-state-request') {
+					const port = event.ports && event.ports[0];
+					if (port) port.postMessage({ roomKey: currentRoom.key, hidden: document.hidden, focused: document.hasFocus() });
+					return;
+				}
+				if (data.type === 'humming-notify-open') openRoomKey(data.roomKey);
+			});
+		}
 		openListsSocket();
+		window.setTimeout(maybePromptNotifications, 1200);
 		window.addEventListener('focus', () => {
 			openListsSocket();
 			refreshExplicitPreference();
@@ -5693,7 +6216,11 @@
 			openListsSocket();
 		});
 		window.addEventListener('storage', event => {
-			if (event.key === SETTINGS_KEY || event.key === null) refreshExplicitPreference();
+			if (event.key !== SETTINGS_KEY && event.key !== null) return;
+			refreshExplicitPreference();
+			if (notifyPanelSync) notifyPanelSync();
+			if (chatNotificationsActive()) refreshPushRegistration();
+			else void disablePushSubscription();
 		});
 		document.addEventListener('visibilitychange', () => {
 			if (document.hidden) return;

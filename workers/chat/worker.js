@@ -50,6 +50,11 @@ const GUEST_DUPLICATE_MESSAGE = "Someone in chat is already using that name. Pic
 const GUEST_SIGNUP_MESSAGE = "Someone in chat is using that name right now. Pick another username.";
 const BLOCKED_WORDS = Array.isArray(bannedWords.words) ? bannedWords.words : [];
 const GIF_MEDIA_HOSTS = Object.freeze(["static.klipy.com", "static1.klipy.com", "static2.klipy.com"]);
+const VAPID_PUBLIC_KEY = "BAkbT3ytTavET7fo9hYX_D6tyGM4nCrbzq-WPZ1ESiZ8iFgKkUhXwsB0KzVuTAv3BQ4nHEYW7THd_j90h4qu2Jo";
+const VAPID_SUBJECT = "https://ghp.hummingbird.rf.gd";
+const PUSH_TTL_SECONDS = 86400;
+const PUSH_RECORD_SIZE = 4096;
+let vapidKeyCache = { secret: "", key: null };
 
 const LEET = {
 	a: "a4@",
@@ -515,6 +520,148 @@ function storedImageResponse(record) {
 	});
 }
 
+function base64UrlToBytes(value) {
+	if (typeof value !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(value)) return null;
+	const trimmed = value.replace(/=+$/, "");
+	try {
+		const padded = trimmed.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - trimmed.length % 4) % 4);
+		const binary = atob(padded);
+		const bytes = new Uint8Array(binary.length);
+		for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+		return bytes;
+	} catch (_) {
+		return null;
+	}
+}
+
+function bytesToBase64Url(bytes) {
+	let binary = "";
+	for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
+	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function concatBytes(...parts) {
+	const length = parts.reduce((sum, part) => sum + part.length, 0);
+	const out = new Uint8Array(length);
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.length;
+	}
+	return out;
+}
+
+async function hmacSha256(keyBytes, dataBytes) {
+	const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	return new Uint8Array(await crypto.subtle.sign("HMAC", key, dataBytes));
+}
+
+function pushEndpointAllowed(hostname, pathname) {
+	const host = String(hostname || "").toLowerCase();
+	const path = String(pathname || "");
+	if (host === "fcm.googleapis.com" || host.endsWith(".fcm.googleapis.com") || host === "google.com" || host.endsWith(".google.com")) {
+		return path.startsWith("/fcm/send/");
+	}
+	return host === "updates.push.services.mozilla.com" || host === "push.services.mozilla.com" ||
+		host === "web.push.apple.com" || host.endsWith(".push.apple.com") ||
+		host === "notify.windows.com" || host.endsWith(".notify.windows.com");
+}
+
+function normalizePushSubscription(value) {
+	if (!value || typeof value !== "object") return null;
+	const endpoint = typeof value.endpoint === "string" ? value.endpoint.trim() : "";
+	if (!endpoint || endpoint.length > 2048) return null;
+	try {
+		const url = new URL(endpoint);
+		if (url.protocol !== "https:" || !pushEndpointAllowed(url.hostname, url.pathname)) return null;
+	} catch (_) {
+		return null;
+	}
+	const keys = value.keys && typeof value.keys === "object" ? value.keys : {};
+	const p256dh = typeof keys.p256dh === "string" ? keys.p256dh.trim() : "";
+	const auth = typeof keys.auth === "string" ? keys.auth.trim() : "";
+	const publicBytes = base64UrlToBytes(p256dh);
+	const authBytes = base64UrlToBytes(auth);
+	if (!publicBytes || publicBytes.length !== 65 || publicBytes[0] !== 4) return null;
+	if (!authBytes || authBytes.length !== 16) return null;
+	return { endpoint, keys: { p256dh, auth } };
+}
+
+async function getVapidKey(secret) {
+	if (vapidKeyCache.secret === secret && vapidKeyCache.key) return vapidKeyCache.key;
+	let jwk;
+	try {
+		jwk = JSON.parse(secret);
+	} catch (_) {
+		return null;
+	}
+	try {
+		const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+		vapidKeyCache = { secret, key };
+		return key;
+	} catch (_) {
+		return null;
+	}
+}
+
+async function sendWebPush(record, payload, secret) {
+	const endpoint = record && typeof record.endpoint === "string" ? record.endpoint : "";
+	if (!endpoint) return { ok: false, gone: true };
+	const p256dh = base64UrlToBytes(record.keys && record.keys.p256dh);
+	const auth = base64UrlToBytes(record.keys && record.keys.auth);
+	if (!p256dh || p256dh.length !== 65 || !auth || auth.length !== 16) return { ok: false, gone: true };
+	const vapidKey = await getVapidKey(secret);
+	if (!vapidKey) return { ok: false, gone: false };
+	let audience;
+	try {
+		audience = new URL(endpoint).origin;
+	} catch (_) {
+		return { ok: false, gone: true };
+	}
+	const ephemeral = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+	const clientKey = await crypto.subtle.importKey("raw", p256dh, { name: "ECDH", namedCurve: "P-256" }, false, []);
+	const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: clientKey }, ephemeral.privateKey, 256));
+	const asPublic = new Uint8Array(await crypto.subtle.exportKey("raw", ephemeral.publicKey));
+	const authPrk = await hmacSha256(auth, shared);
+	const info = concatBytes(encoder.encode("WebPush: info\0"), p256dh, asPublic);
+	const ikm = await hmacSha256(authPrk, concatBytes(info, new Uint8Array([1])));
+	const salt = crypto.getRandomValues(new Uint8Array(16));
+	const prk = await hmacSha256(salt, ikm);
+	const cek = (await hmacSha256(prk, concatBytes(encoder.encode("Content-Encoding: aes128gcm\0"), new Uint8Array([1])))).slice(0, 16);
+	const nonce = (await hmacSha256(prk, concatBytes(encoder.encode("Content-Encoding: nonce\0"), new Uint8Array([1])))).slice(0, 12);
+	const aesKey = await crypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["encrypt"]);
+	const plaintext = concatBytes(encoder.encode(payload), new Uint8Array([2]));
+	const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, tagLength: 128 }, aesKey, plaintext));
+	const recordSize = new Uint8Array(4);
+	new DataView(recordSize.buffer).setUint32(0, PUSH_RECORD_SIZE);
+	const body = concatBytes(salt, recordSize, new Uint8Array([asPublic.length]), asPublic, cipher);
+	const header = bytesToBase64Url(encoder.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+	const claims = bytesToBase64Url(encoder.encode(JSON.stringify({
+		aud: audience,
+		exp: Math.floor(Date.now() / 1000) + 12 * 60 * 60,
+		sub: VAPID_SUBJECT
+	})));
+	const signature = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, vapidKey, encoder.encode(header + "." + claims)));
+	const jwt = header + "." + claims + "." + bytesToBase64Url(signature);
+	let response;
+	try {
+		response = await fetch(endpoint, {
+			method: "POST",
+			headers: {
+				"Authorization": "vapid t=" + jwt + ", k=" + VAPID_PUBLIC_KEY,
+				"Content-Encoding": "aes128gcm",
+				"Content-Type": "application/octet-stream",
+				"TTL": String(PUSH_TTL_SECONDS)
+			},
+			body
+		});
+	} catch (_) {
+		return { ok: false, gone: false };
+	}
+	if (response.status === 404 || response.status === 410) return { ok: false, gone: true, status: response.status };
+	return { ok: response.ok, gone: false, status: response.status };
+}
+
 function jsonResponse(data, status = 200) {
 	return Response.json(data, {
 		status,
@@ -541,6 +688,19 @@ export class ChatRoom {
 			}
 			const name = String(url.searchParams.get("name") || "").trim().toLowerCase();
 			return jsonResponse({ inUse: this.guestNameInUse(name) });
+		}
+		if (url.pathname === "/clear") {
+			if (request.headers.get(INTERNAL_HEADER) !== "1") {
+				return new Response("Not found.", { status: 404 });
+			}
+			this.broadcast({ type: "room_deleted" });
+			for (const client of this.ctx.getWebSockets()) {
+				try {
+					client.close(1000, "Room deleted.");
+				} catch (_) {}
+			}
+			await this.ctx.storage.deleteAll();
+			return jsonResponse({ ok: true });
 		}
 		if (url.pathname !== "/ws") {
 			return new Response("Not found.", { status: 404 });
@@ -730,6 +890,31 @@ export class ChatRoom {
 				client.send(raw);
 			} catch (_) {}
 		}
+	}
+
+	async notifyPush(state, message) {
+		try {
+			const stub = this.env.CHAT_DATA.get(this.env.CHAT_DATA.idFromName(DATA_NAME));
+			await stub.fetch(new Request("https://chat-data/push/fanout", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", [INTERNAL_HEADER]: "1" },
+				body: JSON.stringify({
+					room: state.room || "public",
+					channelName: state.channelName || "",
+					senderId: state.uid || "",
+					message: {
+						id: message.id,
+						name: message.name,
+						text: message.text,
+						uid: message.uid || "",
+						time: message.time,
+						explicit: message.explicit === true,
+						gif: Boolean(message.gif),
+						image: Boolean(message.image)
+					}
+				})
+			}));
+		} catch (_) {}
 	}
 
 	async findMessage(messageId) {
@@ -977,6 +1162,9 @@ export class ChatRoom {
 		}
 
 		this.broadcast({ type: "message", message });
+		const pushTask = this.notifyPush(state, message);
+		if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(pushTask);
+		else await pushTask;
 	}
 
 	async handleReaction(ws, data) {
@@ -1114,6 +1302,9 @@ export class ChatData {
 		const url = new URL(request.url);
 		if (url.pathname === "/lists-ws") return this.openListsSocket(request);
 		try {
+			if (url.pathname === "/push/fanout" && request.method === "POST" && request.headers.get(INTERNAL_HEADER) === "1") {
+				return await this.handlePushFanout(request);
+			}
 			return await this.route(request);
 		} catch (_) {
 			return errorResponse(500, "Something went wrong. Try again.");
@@ -1156,6 +1347,126 @@ export class ChatData {
 		try {
 			ws.close(1011, "WebSocket error.");
 		} catch (_) {}
+	}
+
+	async registerPushSubscription(body, user) {
+		const subscription = normalizePushSubscription(body.subscription);
+		if (!subscription) return errorResponse(400, "Invalid push subscription.");
+		let guestId = "";
+		if (!user) {
+			guestId = cleanUid(body.guestId || "");
+			if (!guestId) return errorResponse(400, "Invalid guest id.");
+		}
+		const key = "push:" + await sha256Hex(subscription.endpoint);
+		const existing = await this.ctx.storage.get(key);
+		await this.ctx.storage.put(key, {
+			endpoint: subscription.endpoint,
+			keys: subscription.keys,
+			userId: user ? user.id : "",
+			guestId: user ? "" : guestId,
+			createdAt: existing && existing.createdAt ? existing.createdAt : Date.now(),
+			updatedAt: Date.now()
+		});
+		return jsonResponse({ ok: true });
+	}
+
+	async unregisterPushSubscription(body, user) {
+		const endpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : "";
+		if (!endpoint) return errorResponse(400, "Missing subscription.");
+		const key = "push:" + await sha256Hex(endpoint);
+		const record = await this.ctx.storage.get(key);
+		if (!record) return jsonResponse({ ok: true });
+		const guestId = cleanUid(body.guestId || "");
+		if (user) {
+			if (record.userId !== user.id) return errorResponse(403, "Not your subscription.");
+		} else if (!guestId || record.guestId !== guestId) {
+			return errorResponse(403, "Not your subscription.");
+		}
+		await this.ctx.storage.delete(key);
+		return jsonResponse({ ok: true });
+	}
+
+	async handlePushFanout(request) {
+		let body;
+		try {
+			body = await request.json();
+		} catch (_) {
+			return errorResponse(400, "Invalid message.");
+		}
+		if (!body || typeof body !== "object") return errorResponse(400, "Invalid message.");
+		const room = typeof body.room === "string" ? body.room : "public";
+		const message = body.message && typeof body.message === "object" ? body.message : null;
+		if (!message || typeof message.name !== "string") return errorResponse(400, "Invalid message.");
+		const senderId = cleanUid(body.senderId || message.uid || "");
+		let allowedUserIds = null;
+		let channelLabel = "";
+		if (isPublicServerRoom(room)) {
+			const channelId = room === "public" ? "general" : publicChannelIdFromRoom(room);
+			const channel = (await this.getPublicChannels()).find(item => item.id === channelId);
+			channelLabel = "#" + (channel ? channel.name : (String(body.channelName || "").trim() || channelId || "general"));
+		} else if (room.startsWith("dm:")) {
+			const ids = room.slice(3).split("|").map(cleanUid).filter(Boolean);
+			if (ids.length !== 2) return jsonResponse({ ok: true, sent: 0 });
+			allowedUserIds = new Set(ids);
+		} else if (room.startsWith("server:")) {
+			const parts = room.slice(7).split(":");
+			const serverId = parts[0] || "";
+			const channelId = parts[1] || "general";
+			if (!/^[0-9a-f-]{36}$/i.test(serverId)) return jsonResponse({ ok: true, sent: 0 });
+			const server = await this.ctx.storage.get(`server:${serverId}`);
+			if (!server) return jsonResponse({ ok: true, sent: 0 });
+			const channel = serverChannels(server).find(item => item.id === channelId);
+			if (!channel) return jsonResponse({ ok: true, sent: 0 });
+			channelLabel = "#" + channel.name;
+			allowedUserIds = new Set();
+			const members = await this.ctx.storage.list({ prefix: `member:${serverId}:` });
+			for (const [key, member] of members) {
+				const id = cleanUid(member && member.userId) || cleanUid(String(key).slice(`member:${serverId}:`.length));
+				if (id) allowedUserIds.add(id);
+			}
+			const ownerId = cleanUid(server.ownerId);
+			if (ownerId) allowedUserIds.add(ownerId);
+		} else {
+			return jsonResponse({ ok: true, sent: 0 });
+		}
+		const secret = typeof this.env.VAPID_PRIVATE_KEY === "string" ? this.env.VAPID_PRIVATE_KEY.trim() : "";
+		if (!secret) return jsonResponse({ ok: true, sent: 0 });
+		const sender = cleanName(message.name || "Someone");
+		const title = channelLabel ? sender + " in " + channelLabel : sender;
+		let bodyText = String(message.text ?? "").replace(/\s+/g, " ").trim();
+		if (message.explicit === true) bodyText = "Hidden message";
+		if (!bodyText && message.gif) bodyText = "Sent a GIF";
+		if (!bodyText && message.image) bodyText = "Sent an image";
+		if (!bodyText) bodyText = "New message";
+		if (bodyText.length > 160) bodyText = bodyText.slice(0, 157) + "…";
+		const payload = JSON.stringify({
+			title,
+			body: bodyText,
+			tag: "hummingchat-" + room,
+			roomKey: room
+		});
+		const records = await this.ctx.storage.list({ prefix: "push:" });
+		const targets = [];
+		for (const [key, record] of records) {
+			if (!record || typeof record.endpoint !== "string") continue;
+			if (allowedUserIds && (!record.userId || !allowedUserIds.has(record.userId))) continue;
+			if (senderId && record.userId === senderId) continue;
+			targets.push([key, record]);
+			if (targets.length >= 500) break;
+		}
+		let sent = 0;
+		let removed = 0;
+		await Promise.all(targets.map(async ([key, record]) => {
+			const result = await sendWebPush(record, payload, secret);
+			if (result.ok) sent += 1;
+			if (result.gone) {
+				removed += 1;
+				try {
+					await this.ctx.storage.delete(key);
+				} catch (_) {}
+			}
+		}));
+		return jsonResponse({ ok: true, sent, removed });
 	}
 
 	async auth(request) {
@@ -1602,6 +1913,16 @@ export class ChatData {
 			return jsonResponse({ ok: true });
 		}
 
+		if (method === "POST" && path === "/push/subscribe") {
+			const auth = await this.auth(request);
+			return this.registerPushSubscription(body, auth ? auth.user : null);
+		}
+
+		if (method === "POST" && path === "/push/unsubscribe") {
+			const auth = await this.auth(request);
+			return this.unregisterPushSubscription(body, auth ? auth.user : null);
+		}
+
 		const auth = await this.auth(request);
 		if (!auth) return errorResponse(401, "Please log in again.");
 		return this.routeAuthed(auth.user, url, path, method, body);
@@ -1879,6 +2200,52 @@ export class ChatData {
 			await storage.put(`userv:${user.id}:${server.id}`, { serverId: server.id });
 			this.broadcastListsChanged();
 			return jsonResponse({ server: await this.serverView(server) }, 201);
+		}
+
+		if (method === "POST" && path === "/servers/delete") {
+			const serverId = String(body.serverId ?? "");
+			const server = await storage.get(`server:${serverId}`);
+			if (!server) return errorResponse(404, "That server does not exist.");
+			if (server.ownerId !== user.id) return errorResponse(403, "Only the server owner can delete this server.");
+			if (String(body.confirmName ?? "").trim() !== server.name) {
+				return errorResponse(400, "Type the server name exactly to confirm.");
+			}
+			const channels = serverChannels(server);
+			for (const channel of channels) {
+				const room = `server:${serverId}:${channel.id}`;
+				try {
+					const stub = this.env.CHAT_ROOM.get(this.env.CHAT_ROOM.idFromName(roomStorageName(room)));
+					await stub.fetch(new Request("https://chat-room/clear", {
+						method: "POST",
+						headers: { [INTERNAL_HEADER]: "1" }
+					}));
+				} catch (_) {}
+			}
+			const members = await storage.list({ prefix: `member:${serverId}:` });
+			const deleteKeys = [`server:${serverId}`, `servericon:${serverId}`];
+			for (const [key, member] of members) {
+				deleteKeys.push(key);
+				const memberId = cleanUid(member && member.userId) || cleanUid(String(key).slice(`member:${serverId}:`.length));
+				if (memberId) deleteKeys.push(`userv:${memberId}:${serverId}`);
+			}
+			const invites = await storage.list({ prefix: "invite:" });
+			for (const key of invites.keys()) {
+				if (String(key).endsWith(`:${serverId}`)) deleteKeys.push(key);
+			}
+			const tickets = await storage.list({ prefix: "ticket:" });
+			for (const [key, record] of tickets) {
+				if (record && String(record.room || "").startsWith(`server:${serverId}:`)) deleteKeys.push(key);
+			}
+			const uploads = await storage.list({ prefix: "upload:" });
+			for (const [key, record] of uploads) {
+				if (!record || typeof record !== "object" || String(record.room || "").indexOf(`server:${serverId}:`) !== 0) continue;
+				deleteKeys.push(key);
+				const chunks = Number.isInteger(record.chunks) ? record.chunks : 0;
+				for (let index = 0; index < chunks; index += 1) deleteKeys.push(`upload:${record.id}:${index}`);
+			}
+			await storage.delete([...new Set(deleteKeys)]);
+			this.broadcastListsChanged();
+			return jsonResponse({ ok: true, id: serverId });
 		}
 
 		if (method === "POST" && path === "/servers/settings") {

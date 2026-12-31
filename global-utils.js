@@ -10,7 +10,8 @@
   const DEFAULT_FAVICON = 'img/humming.png?v=20261222-favicon-pixel-bird-v3';
   const SITE_APPEARANCE_RUNTIME_KEY = 'hummingbird_site_appearance_runtime_v1';
   const SITE_APPEARANCE_CHANNEL_NAME = 'hummingbird-site-appearance-v1';
-  const RUNTIME_VERSION = '20261225-winter-v9';
+  const SLOW_DEVICE_PROMPT_KEY = 'hummingbird_slow_device_prompt_v1';
+  const RUNTIME_VERSION = '20261231-perf-v2';
   const BACKGROUND_IMAGE_DB_NAME = 'hummingbird-site-background-image-v1';
   const BACKGROUND_IMAGE_STORE_NAME = 'images';
   let siteAppearanceChannel = null;
@@ -42,6 +43,7 @@
     showRecentlyPlayed: false,
     hideGameThumbnails: false,
     showExplicitWords: false,
+    chatNotifications: false,
     logoClickGame: 'tetris',
     pastAccentColors: [],
     disguiseTitle: '',
@@ -297,6 +299,7 @@
       showRecentlyPlayed: source.showRecentlyPlayed === true,
       hideGameThumbnails: source.hideGameThumbnails === true,
       showExplicitWords: source.showExplicitWords === true,
+      chatNotifications: source.chatNotifications === true,
       logoClickGame: ['off', 'flappy', 'dino', 'snake', 'pong', 'tetris', 'chess'].includes(source.logoClickGame) ? source.logoClickGame : DEFAULTS.logoClickGame,
       pastAccentColors: Array.isArray(source.pastAccentColors)
         ? source.pastAccentColors.filter(color => typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color)).slice(0, 10)
@@ -869,6 +872,45 @@
     applySettings();
   });
 
+  function isReallySlowDevice() {
+    const cores = Number(navigator.hardwareConcurrency);
+    const memory = Number(navigator.deviceMemory);
+    const oneCore = Number.isFinite(cores) && cores > 0 && cores <= 1;
+    const lowMemory = Number.isFinite(memory) && memory > 0 && memory <= 2;
+    return oneCore || lowMemory;
+  }
+
+  function maybeShowSlowDevicePrompt() {
+    if (!isReallySlowDevice() || settings.lightweight) return;
+    try {
+      if (localStorage.getItem(SLOW_DEVICE_PROMPT_KEY)) return;
+    } catch (_) {}
+    if (document.getElementById('slowDevicePrompt')) return;
+    const prompt = document.createElement('div');
+    prompt.id = 'slowDevicePrompt';
+    prompt.className = 'slow-device-prompt';
+    prompt.setAttribute('role', 'dialog');
+    prompt.setAttribute('aria-label', 'Lightweight mode suggestion');
+    prompt.innerHTML = '<p>Your device is really slow. Enable lightweight mode?</p>'
+      + '<div class="slow-device-prompt-actions">'
+      + '<button type="button" id="slowDeviceDismiss">No thanks</button>'
+      + '<button type="button" id="slowDeviceEnable">Enable</button>'
+      + '</div>';
+    document.body.appendChild(prompt);
+    prompt.querySelector('#slowDeviceDismiss').addEventListener('click', () => {
+      try { localStorage.setItem(SLOW_DEVICE_PROMPT_KEY, 'dismissed'); } catch (_) {}
+      prompt.remove();
+    });
+    prompt.querySelector('#slowDeviceEnable').addEventListener('click', () => {
+      settings.lightweight = true;
+      try { localStorage.setItem(SLOW_DEVICE_PROMPT_KEY, 'enabled'); } catch (_) {}
+      saveSettings();
+      applySettings();
+      syncSettingsControls();
+      prompt.remove();
+    });
+  }
+
   function initialize() {
     clearLegacyAccountData();
     clearHardRefreshMarker();
@@ -902,6 +944,7 @@
     bindHomeLogoRefresh();
     injectContextMenu();
     bindGlobalKeys();
+    window.setTimeout(maybeShowSlowDevicePrompt, 1000);
   }
 
   function clearHardRefreshMarker() {
@@ -1074,7 +1117,10 @@
         body.style.setProperty('--solid-page-background', SOLID_BACKGROUND_COLORS[settings.background]);
       } else if (settings.background === 'custom') body.classList.add('custom-background');
     }
-    if (settings.lightweight) body.classList.add('lightweight-mode');
+    if (settings.lightweight) {
+      body.classList.add('lightweight-mode');
+      document.getElementById('slowDevicePrompt')?.remove();
+    }
     if (surfaceStyle !== 'glass') body.classList.add('no-glass');
     if (settings.reducedMotion) body.classList.add('reduced-motion');
     if (settings.compactCards) body.classList.add('compact-cards');
@@ -1467,6 +1513,25 @@
     syncSettingsControls();
   }
 
+  function requestChatNotificationPermission() {
+    if (!('Notification' in window)) return Promise.resolve('unsupported');
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        const current = Notification.permission === 'granted' || Notification.permission === 'denied' ? Notification.permission : 'default';
+        resolve(value === 'granted' || value === 'denied' || value === 'default' ? value : current);
+      };
+      try {
+        const result = Notification.requestPermission(finish);
+        if (result && typeof result.then === 'function') result.then(finish, () => finish(''));
+      } catch (_) {
+        finish('');
+      }
+    });
+  }
+
   function injectSettingsDialog() {
     const currentPage = location.pathname.split('/').pop() || 'index.html';
     if (currentPage !== 'settings.html' || document.getElementById('siteSettingsPanel')) return;
@@ -1620,6 +1685,8 @@
         <section class="settings-section"><h3>Chat</h3>
           <label class="settings-check"><input id="settingShowExplicitWords" type="checkbox"><span>Show explicit words</span></label>
           <p class="settings-description">Turn this on to show chat messages with banned words and allow them in your messages. When it is off, chat hides those messages.</p>
+          <label class="settings-check"><input id="settingChatNotifications" type="checkbox"><span>HummingChat notifications</span></label>
+          <p class="settings-description" id="settingChatNotificationsHelp">Get a browser notification for new HummingChat messages when HummingChat is in another tab or the browser is not focused. HummingChat also asks you once when you open it.</p>
         </section>
 
         <section class="settings-section"><h3>Interface</h3>
@@ -1655,6 +1722,7 @@
     document.getElementById('settingsSearch').addEventListener('input', event => filterSettingsSections(event.target.value));
     document.getElementById('settingsReset').addEventListener('click', () => {
       settings = { ...DEFAULTS, eventStates: {}, pastAccentColors: [] };
+      try { localStorage.removeItem(SLOW_DEVICE_PROMPT_KEY); } catch (_) {}
       if (customBackgroundImage) URL.revokeObjectURL(customBackgroundImage);
       customBackgroundImage = '';
       customBackgroundImageIsLight = false;
@@ -1689,6 +1757,46 @@
         control.addEventListener('change', () => updateSettingFromControl(control, key));
       }
     });
+    const chatNotifyControl = document.getElementById('settingChatNotifications');
+    const chatNotifyHelp = document.getElementById('settingChatNotificationsHelp');
+    const chatNotifyHelpDefault = chatNotifyHelp ? chatNotifyHelp.textContent : '';
+    const chatNotifySupported = 'Notification' in window;
+    if (chatNotifyControl && !chatNotifySupported) {
+      chatNotifyControl.disabled = true;
+      if (chatNotifyHelp) chatNotifyHelp.textContent = 'This browser does not support notifications.';
+    }
+    if (chatNotifyControl) {
+      chatNotifyControl.addEventListener('change', async () => {
+        if (chatNotifyHelp) chatNotifyHelp.textContent = chatNotifyHelpDefault;
+        if (!chatNotifySupported) {
+          settings.chatNotifications = false;
+          saveSettings();
+          syncSettingsControls();
+          if (chatNotifyHelp) chatNotifyHelp.textContent = 'This browser does not support notifications.';
+          return;
+        }
+        if (!chatNotifyControl.checked) {
+          settings.chatNotifications = false;
+          saveSettings();
+          syncSettingsControls();
+          return;
+        }
+        chatNotifyControl.disabled = true;
+        let permission = Notification.permission === 'granted' || Notification.permission === 'denied' ? Notification.permission : 'default';
+        if (permission === 'default') permission = await requestChatNotificationPermission();
+        chatNotifyControl.disabled = false;
+        settings.chatNotifications = permission === 'granted';
+        if (permission === 'granted') {
+          try { localStorage.setItem('humming-chat-notify-prompted', '1'); } catch (_) {}
+        }
+        saveSettings();
+        syncSettingsControls();
+        if (chatNotifyHelp) {
+          if (permission === 'denied') chatNotifyHelp.textContent = 'Notifications are blocked. Allow them for this site in your browser settings.';
+          else if (permission !== 'granted') chatNotifyHelp.textContent = 'Notifications were not enabled. Turn the switch on to try again.';
+        }
+      });
+    }
     document.querySelectorAll('[data-background-style]').forEach(button => {
       button.addEventListener('click', () => {
         const nextStyle = button.dataset.backgroundStyle;
@@ -2416,6 +2524,7 @@
   }
 
   function syncSettingsControls() {
+    const chatNotifyOn = typeof Notification !== 'undefined' && Notification.permission === 'granted' && settings.chatNotifications === true;
     const values = {
       settingBackground: settings.background, settingMovingBackground: effectiveMovingBackground(), settingSpaceBackground: settings.spaceBackground, settingAutoAccent: settings.autoAccent, settingAccent: settings.accent, settingCustomBackground: settings.customBackground,
       settingCustomAccent: settings.customAccent, settingFontScale: settings.fontScale,
@@ -2429,6 +2538,7 @@
       settingLightweight: settings.lightweight, settingContextMenu: settings.customContextMenu,
       settingShowRecentlyPlayed: settings.showRecentlyPlayed, settingHideGameThumbnails: settings.hideGameThumbnails,
       settingShowExplicitWords: settings.showExplicitWords,
+      settingChatNotifications: chatNotifyOn,
       settingLogoClickGame: settings.logoClickGame,
       settingEmergencyTemplate: settings.emergencyTemplate, settingDisguiseOnLeave: settings.disguiseOnLeave,
       settingStayDisguisedOnReturn: settings.stayDisguisedOnReturn,
